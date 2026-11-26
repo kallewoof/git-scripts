@@ -25,7 +25,7 @@ WORK=$(cd "$WORK" && pwd -P)
 
 # Keep the operator's configured models and commit signing out of the disposable repositories.
 export GIT_CONFIG_GLOBAL="$WORK/global"
-unset GIT_DISPATCH_IMPLEMENTER DISPATCH_TEST_TOKEN DISPATCH_TEST_LITERAL
+unset GIT_DISPATCH_IMPLEMENTER DISPATCH_TEST_TOKEN DISPATCH_TEST_LITERAL DISPATCH_TEST_STREAM DISPATCH_TEST_EXIT
 
 TESTS_RUN=0
 TESTS_FAILED=0
@@ -92,6 +92,21 @@ for agent in claude codex omp agent; do
 if [ "${AGENT_FORBIDDEN:-0}" = 1 ]; then
     echo "FAIL: setup-only invoked an agent" >&2
     exit 99
+fi
+if [ -n "${DISPATCH_TEST_STREAM:-}" ]; then
+    printf '%s\0' "$(basename "$0")" "$@" > "$AGENT_LOG.argv"
+    if [ "$(basename "$0")" = codex ]; then
+        while [ "$#" -ge 2 ]; do
+            if [ "$1" = -o ]; then
+                printf 'Codex final\nsecond line\n' > "$2"
+                break
+            fi
+            shift
+        done
+    fi
+    cat -- "$DISPATCH_TEST_STREAM"
+    echo 'worker stderr' >&2
+    exit "${DISPATCH_TEST_EXIT:-0}"
 fi
 EOF
     chmod +x "$FAKEBIN/$agent"
@@ -2110,6 +2125,161 @@ git -C "$MAIN" config --add dispatch.model.local.v1.env 'CLAUDE_CODE_MAX_CONTEXT
 run_dispatch --dry-run --agent local.v1 "$T"
 assert_eq 'explicit context has no derivation or value in preview' 'git-dispatch: env: CLAUDE_CODE_MAX_CONTEXT_TOKENS=<masked>' \
     "$(grep 'env: CLAUDE_CODE_MAX_CONTEXT_TOKENS=' <<< "$OUT")"
+
+headless_line='You are running headless; nobody can answer a question mid-turn. If you are blocked or need a decision, write the question in the task file under your report, set the status you would otherwise set, and stop.'
+check_headless_argv() {
+    if cmp -s "$LOG.argv" <(printf '%s\0' "$@"); then
+        ok "exact $1 argv, including multiline prompt"
+    else
+        fail "wrong $1 argv: $(tr '\0' '|' < "$LOG.argv")"
+    fi
+}
+dispatch_log() { sed -n 's/^git-dispatch: log: //p' <<< "$OUT"; }
+
+begin test_headless_claude "a configured Claude turn logs its stream, publishes its ID and resumes with history"
+server_project
+git -C "$MAIN" config dispatch.headless.claudePermissionMode acceptEdits
+export DISPATCH_TEST_STREAM="$D/events"
+cat > "$DISPATCH_TEST_STREAM" <<EOF
+{"type":"assistant","session_id":"$ID2"}
+{"type":"system","subtype":"init","session_id":"$ID1"}
+{"type":"result","result":"one\ntwo\nthree\nfour\nfive\nsix"}
+EOF
+printf '**Implementer Session ID: unassigned**\n' >> "$T"
+before=$(cat "$T")
+run_dispatch --headless --effort xhigh --agent local.v1 "$T" -- --model 'worker model'
+log=$(dispatch_log)
+last_message="${log%.jsonl}-last.txt"
+check_server_worker 131072
+assert_eq 'configured environment comes through' 'GIT_DISPATCH_IMPLEMENTER=Local Model' "$(grep ^GIT_DISPATCH_IMPLEMENTER= "$LOG")"
+check_headless_argv claude -p --effort xhigh --permission-mode acceptEdits --verbose --output-format stream-json \
+    --model 'worker model' $'Task: terea@model/context/TASK_model.md\n'"$headless_line"
+assert_eq 'configured worker cwd' "$ROOT" "$(agent_cwd)"
+assert_contains 'names new session' "session: $ID1" "$OUT"
+assert_contains 'warns when logs are visible to git' 'WARNING: dispatch logs are not ignored' "$ERR"
+assert_eq 'log is under the checkout' "$ROOT/terea@model/claude-tmp/dispatch" "$(dirname -- "$log")"
+[[ "$(basename -- "$log")" =~ ^[0-9]{8}T[0-9]{6}\.[0-9]+Z-model\.jsonl$ ]] && ok 'UTC log filename' || fail 'UTC log filename'
+cmp -s "$DISPATCH_TEST_STREAM" "$log" && ok 'verbatim stream' || fail 'verbatim stream'
+assert_eq 'full Claude final message' $'one\ntwo\nthree\nfour\nfive\nsix' "$(cat "$last_message")"
+assert_eq 'preview limited to first five lines' $'one\ntwo\nthree\nfour\nfive' "$(tail -5 <<< "$OUT")"
+expected=${before/\*\*Implementer: unassigned\*\*/**Implementer: Local Model**}
+assert_eq 'only the real header changed' "${expected/\*\*Implementer Session ID: unassigned\*\*/**Harness: claude-code**$'\n'**Implementer Session ID: $ID1**}" "$(cat "$T")"
+[ -L "$T" ] && ok 'moveTask link survives' || fail 'moveTask link survives'
+echo '## Report' >> "$T"
+run_dispatch --headless "$T"
+check_headless_argv claude -p --effort high --resume "$ID1" --permission-mode acceptEdits --verbose --output-format stream-json \
+    $'Continue task: terea@model/context/TASK_model.md - read it from the end.\n'"$headless_line"
+check_server_worker 131072
+[ "$log" != "$(dispatch_log)" ] && [ -f "$log" ] && ok 'resume retains first log' || fail 'resume retains first log'
+unset DISPATCH_TEST_STREAM
+run_dispatch "$T"
+assert_eq 'interactive resume uses original argv and prompt' \
+    "claude|--effort|high|--resume|$ID1|Continue task: terea@model/context/TASK_model.md - read it from the end." "$(agent_argv)"
+unset SERVER_FIXTURES
+
+begin test_headless_codex "Codex exec preserves sandbox and repeated config on start and resume"
+new_project "$CURRENT"
+T="$MAIN/context/TASK_headless.md"
+git -C "$MAIN" config dispatch.root "$ROOT"
+git -C "$MAIN" config dispatch.trackTask true
+git -C "$MAIN" config dispatch.headless.codexSandbox workspace-write
+roots='sandbox_workspace_write.writable_roots=["/a dir/.git"]'
+git -C "$MAIN" config --add dispatch.headless.codexConfig "$roots"
+git -C "$MAIN" config --add dispatch.headless.codexConfig 'model="sample"'
+echo 'claude-tmp/' >> "$MAIN/.gitignore"
+commit_all "$MAIN" ignore-logs
+write_task "$T" Pending unassigned unassigned terea@exec unassigned
+export DISPATCH_TEST_STREAM="$D/events"
+printf '{"type":"thread.started","thread_id":"%s"}\n{"type":"turn.started"}\n' "$ID2" > "$DISPATCH_TEST_STREAM"
+before=$(snapshot)
+run_dispatch --dry-run --headless --agent codex --cwd "$D" --effort ultra "$T"
+assert_eq 'preview exit' 0 "$STATUS"
+assert_eq 'preview changes nothing' "$before" "$(snapshot)"
+assert_contains 'preview shows sandbox config' 'dispatch.headless.codexSandbox=workspace-write' "$OUT"
+assert_contains 'preview names additional config' 'dispatch.headless.codexConfig=' "$OUT"
+base_args=(codex exec -s workspace-write -c "$roots" -c 'model="sample"' -c 'model_reasoning_effort="ultra"')
+log=$(dispatch_log)
+prompt=$'Task: proj/terea@exec/context/TASK_headless.md\n'"$headless_line"
+printf -v quoted '%q ' "${base_args[@]}" --json -o "${log%.jsonl}-last.txt" "$prompt"
+assert_contains 'preview quotes complete argv and chosen log basename' "exec: ${quoted% }" "$OUT"
+export DISPATCH_TEST_EXIT=23
+run_dispatch --headless --agent codex --cwd "$D" --effort ultra "$T"
+log=$(dispatch_log)
+last_message="${log%.jsonl}-last.txt"
+check_headless_argv "${base_args[@]}" --json -o "$last_message" "$prompt"
+assert_eq 'worker failure passed through' 23 "$STATUS"
+assert_contains 'exit status printed' 'worker exit: 23' "$OUT"
+assert_contains 'last message printed on failure' $'Codex final\nsecond line' "$OUT"
+assert_eq 'codex final file' $'Codex final\nsecond line' "$(cat "$last_message")"
+assert_eq 'ignored logs produce no warning' '' "$(grep 'not ignored' <<< "$ERR")"
+assert_eq 'worker stderr stays available' 'worker stderr' "$(grep -Fx 'worker stderr' <<< "$ERR")"
+assert_eq 'overridden cwd' "$D" "$(agent_cwd)"
+cmp -s "$DISPATCH_TEST_STREAM" "$log" && ok 'Codex raw events' || fail 'Codex raw events'
+T="$ROOT/terea@exec/context/TASK_headless.md"
+assert_contains 'record session on failure in tracked task' "**Implementer Session ID: $ID2**" "$(cat "$T")"
+assert_eq 'fill existing unassigned harness exactly once' '**Harness: codex**' "$(grep '^\*\*Harness:' "$T")"
+unset DISPATCH_TEST_EXIT
+run_dispatch --headless --cwd "$D" --effort ultra "$T"
+log=$(dispatch_log)
+assert_eq 'Codex resume exit' 0 "$STATUS"
+check_headless_argv "${base_args[@]}" resume --json -o "${log%.jsonl}-last.txt" "$ID2" \
+    $'Follow-up task: proj/terea@exec/context/TASK_headless.md\n'"$headless_line"
+unset DISPATCH_TEST_STREAM
+run_dispatch "$T"
+assert_eq 'interactive Codex argv still resumes through the normal path' \
+    "codex|resume|-c|model_reasoning_effort=\"high\"|-C|$ROOT|$ID2|Follow-up task: terea@exec/context/TASK_headless.md" "$(agent_argv)"
+
+begin test_headless_no_id "irrelevant and invalid IDs leave the task intact, with a diagnostic"
+new_project "$CURRENT"
+T="$MAIN/context/TASK_no_id.md"
+write_task "$T" Pending unassigned unassigned terea@no-id
+git -C "$MAIN" config dispatch.headless.claudePermissionMode acceptEdits
+export DISPATCH_TEST_STREAM="$D/events"
+printf '%s\n' 'incomplete event' '{"type":"system","subtype":"init","session_id":"invalid"}' \
+    "{\"type\":\"result\",\"session_id\":\"$ID2\",\"result\":\"done\"}" > "$DISPATCH_TEST_STREAM"
+before=$(sha1sum "$T")
+run_dispatch --headless "$T"
+assert_eq 'worker status preserved without ID' 0 "$STATUS"
+assert_contains 'missing ID warning' 'WARNING: no session ID' "$ERR"
+assert_eq 'header unchanged' "$before" "$(sha1sum "$T")"
+unset DISPATCH_TEST_STREAM
+
+begin test_headless_crlf "recording an ID preserves CRLF, header spacing and a quoted body header"
+new_project "$CURRENT"
+T="$MAIN/context/TASK_crlf.md"
+write_task "$T" Pending unassigned unassigned terea@crlf
+sed -i 's/Session ID: unassigned\*\*/Session ID:  unassigned  ** /; s/$/\r/' "$T"
+sed "/^\\*\\*Implementer Session ID:/i **Harness: claude-code**\\r" "$T" |
+    sed "s/Session ID:  unassigned/Session ID:  $ID1/" > "$D/expected"
+export DISPATCH_TEST_STREAM="$D/events"
+printf '{"type":"system","subtype":"init","session_id":"%s"}\n' "$ID1" > "$DISPATCH_TEST_STREAM"
+git -C "$MAIN" config dispatch.headless.claudePermissionMode acceptEdits
+run_dispatch --headless "$T"
+assert_eq 'CRLF start succeeds' 0 "$STATUS"
+cmp -s "$D/expected" "$T" && ok 'header bytes preserved around assigned identity' || fail 'CRLF header edit'
+unset DISPATCH_TEST_STREAM
+
+begin test_headless_refusals "headless permissions and supported harnesses are checked before setup"
+new_project "$CURRENT"
+T="$MAIN/context/TASK_refuse.md"
+write_task "$T" Pending unassigned unassigned terea@refuse
+for agent in omp cursor; do
+    refused "$agent unsupported" "--headless is not supported for $agent" --headless --agent "$agent" "$T"
+done
+refused 'setup only' '--headless and --setup-only' --setup-only --headless "$T"
+refused 'Claude missing mode' dispatch.headless.claudePermissionMode --headless "$T"
+refused 'Codex missing sandbox' dispatch.headless.codexSandbox --headless --agent codex "$T"
+git -C "$MAIN" config dispatch.headless.claudePermissionMode bypassPermissions
+refused 'Claude bypass mode' 'unsupported headless permission' --headless "$T"
+git -C "$MAIN" config dispatch.headless.codexSandbox danger-full-access
+refused 'Codex unrestricted sandbox' 'unsupported headless permission' --headless --agent codex "$T"
+git -C "$MAIN" config dispatch.headless.codexSandbox workspace-write
+for cfg in 'sandbox_mode="danger-full-access"' '--dangerously-bypass-approvals-and-sandbox'; do
+    git -C "$MAIN" config dispatch.headless.codexConfig "$cfg"
+    refused 'Codex bypass in repeated config' dispatch.headless.codexConfig --dry-run --headless --agent codex "$T"
+done
+git -C "$MAIN" config dispatch.headless.claudePermissionMode acceptEdits
+refused 'passthrough bypass flag' 'permissions come from git config' --headless "$T" -- --dangerously-skip-permissions
 
 echo
 echo "== behaviour -> test mapping =="

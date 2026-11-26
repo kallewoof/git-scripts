@@ -588,10 +588,10 @@ test the fix rather than the property.
 # git dispatch
 
 ```
-git dispatch [--dry-run] [--setup-only] [--agent NAME] [--effort LEVEL] [--cwd DIR] <task file> [-- <args...>]
+git dispatch [--dry-run] [--setup-only | --headless] [--agent NAME] [--effort LEVEL] [--cwd DIR] <task file> [-- <args...>]
 ```
 
-Everything after a `--` following the task file goes verbatim to the agent program. For a task whose
+In interactive mode, everything after a `--` following the task file goes verbatim to the agent program. For a task whose
 Harness is Codex:
 
 ```sh
@@ -638,8 +638,8 @@ On resume, dispatch looks for an exact match between `Implementer` and a configu
 
 `Checkout: <repo>@<slug>` names the worktree. `<repo>` is the directory name of the repo's main checkout, and
 it has to be the repo the task file is in. The worktree is `<project root>/<repo>@<slug>` on
-`task/<slug>`. The task file itself stays in the main checkout's `context/` and is only ever read, unless
-`dispatch.moveTask` moves it into the checkout (below). A path to
+`task/<slug>`. The task file stays in the main checkout's `context/` unless
+`dispatch.moveTask` moves it into the checkout (below). A new headless session records its identity there. A path to
 it through any checkout resolves the same way, since the main checkout comes from the repository's common
 git dir (and, for a submodule, from its `core.worktree`).
 
@@ -714,6 +714,68 @@ the same steps (the project root and whether it came from `dispatch.root` or the
 command, the exact argv as `printf %q` would quote it, and the cwd) and changes nothing. A set
 `GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR` or `GIT_INDEX_FILE` is refused: it would point every git command,
 the agent's included, at a repository the task file did not name.
+
+## Headless dispatch
+
+Use `--headless` to run one Claude Code or Codex turn from a shell without a terminal.
+Set the permission key for the harness you use in the task repository or your global Git config.
+
+```sh
+git config dispatch.headless.claudePermissionMode acceptEdits
+git config dispatch.headless.codexSandbox workspace-write
+git dispatch --dry-run --headless --agent codex context/TASK_x.md
+git dispatch --headless --agent codex context/TASK_x.md
+```
+
+The preview prints the log path, permission settings, cwd and shell-quoted command.
+Dispatch uses the usual checkout, prompt, effort and configured model environment. It adds one
+line asking an unattended worker to put any blocking question in its task report and stop.
+Claude runs with `-p --verbose --output-format stream-json`. Codex runs with `exec --json`
+and receives the sandbox on `exec`, including for `exec resume`. Each
+`dispatch.headless.codexConfig` value becomes a separate `-c key=value` argument.
+Codex applies its usual trust check to the launch directory.
+
+Headless mode requires an explicit permission setting and rejects bypass modes, including
+`bypassPermissions` and `danger-full-access`. Use Git config and the harness's own settings
+for permissions. Omp, Cursor and `--setup-only` are unsupported in headless mode.
+
+The worker's stdout streams to `<checkout>/claude-tmp/dispatch/<UTC timestamp>-<slug>.jsonl`.
+Stderr stays on the calling shell. Dispatch checks each output path with `git check-ignore` in the
+checkout and warns if Git would show it. To see which rule matched, run
+`git -C <checkout> check-ignore -v -- claude-tmp/dispatch/<log filename>`.
+The sibling `…-last.txt` holds the final message. Dispatch prints its first five lines and
+exits with the worker's exit code. A worker can report a blocked task and still exit zero.
+
+Dispatch uses Python 3 to read session events. For a new session it writes the UUID and harness
+to the task header when the ID arrives, along with the display name for a configured model.
+If the stream has no valid ID, dispatch warns and leaves the header alone.
+To continue in a terminal, run `claude --resume <id>` or `codex resume <id>` from the printed cwd.
+A later `git dispatch <task>` on a Pending or Returned task also restores its configured model
+environment and sends the usual follow-up or continuation prompt.
+
+### Permissions for worktree commits
+
+Tested on Linux with Codex 0.172.0 and Claude Code 2.1.332, using linked scratch worktrees.
+From the usual dispatch cwd (the worktree's parent), Codex with plain `workspace-write` failed
+at `<main>/.git/worktrees/<checkout>/index.lock` with `Read-only file system`.
+Granting the common Git directory as the sole extra writable root let the worker commit.
+Find the absolute path with `git rev-parse --path-format=absolute --git-common-dir` in the repository.
+
+```sh
+git config --add dispatch.headless.codexConfig \
+  'sandbox_workspace_write.writable_roots=["/absolute/path/to/main/.git"]'
+```
+
+A scratch pre-commit hook that wrote outside those roots failed at its cache file with
+`Read-only file system`. Adding the cache directory to the **same array** let the resumed
+worker complete the commit. When Codex started **inside the linked worktree** via its cwd,
+the common-directory grant still left `index.lock` read-only. The successful runs used
+the parent directory and `git -C <checkout>`.
+
+Claude's `acceptEdits` run reported `This command requires approval` for
+`git commit --allow-empty -m probe`. Adding `Bash(git commit --allow-empty -m probe)` to
+`permissions.allow` in the scratch project's Claude settings let the same session commit on
+resume. Use an allow rule matching the Git commands your worker is expected to run.
 
 ## Configured models
 

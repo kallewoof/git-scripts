@@ -5,7 +5,7 @@
 # file LICENSE or http://www.opensource.org/licenses/mit-license.php.
 
 # Usage:
-#   git dispatch [--dry-run] [--setup-only] [--agent NAME] [--effort LEVEL] [--cwd DIR] <task file> [-- <args...>]
+#   git dispatch [--dry-run] [--setup-only | --headless] [--agent NAME] [--effort LEVEL] [--cwd DIR] <task file> [-- <args...>]
 #
 #   Read a task file (<project root>/<repo>/context/TASK_<name>.md), set up its checkout
 #   (<project root>/<repo>@<slug> on task/<slug>, from its 'Checkout: <repo>@<slug>' line), and
@@ -83,7 +83,7 @@
 # The reviewer commits a git mv into dispatch.archiveDir (default history/tasks) before collect.
 # Setup summary prefixes stay unchanged; add:, commit:, link: none and unlink: describe new steps.
 #
-# Without trackTask the task file is read, never written. Only a status of Pending or Returned is dispatched. An
+# A new headless session records its ID and harness in the task. Only Pending or Returned is dispatched. An
 # existing worktree is reused (trackTask may commit notes); a task/<slug> branch without its worktree is
 # refused. Validation runs before the first change; a trackTask commit refusal rolls setup back.
 # Every refusal exits 1 naming its cause.
@@ -112,11 +112,14 @@ usage() {
 Usage:
   git dispatch --list
                 List root-wide tasks and drafts: repository, slug, status, session, task-path (TSV).
-  git dispatch [--dry-run] [--setup-only] [--agent NAME] [--effort LEVEL] [--cwd DIR] <task file> [-- <args...>]
+  git dispatch [--dry-run] [--setup-only | --headless] [--agent NAME] [--effort LEVEL] [--cwd DIR] <task file> [-- <args...>]
                 Set up the task's checkout (<repo>@<slug>, on task/<slug>) and start or resume
                 its worker in the project root (the main checkout's parent, or dispatch.root).
   --dry-run     Print the root and where it came from, the worktree command, the agent's
                 argv and its cwd; change nothing.
+  --headless    Run one Claude or Codex turn and log it under <checkout>/claude-tmp/dispatch/.
+                Set dispatch.headless.claudePermissionMode or dispatch.headless.codexSandbox.
+                Add Codex overrides with repeated dispatch.headless.codexConfig entries.
   --setup-only Prepare the checkout and task file, then stop before cd/exec. Print the
                 checkout, task-path, cwd, exact prompt and informational exec argv.
                 With --dry-run, preview the same setup without changing anything.
@@ -156,7 +159,7 @@ usage_error() {
     exit 2
 }
 
-list_only=0
+list_only=0 headless=0
 dry_run=0 setup_only=0 agent_opt="" cwd_opt="" task="" seen_agent=0 seen_cwd=0
 effort=$DEFAULT_EFFORT seen_effort=0
 agent_args=()
@@ -164,6 +167,7 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --list) list_only=1 ;;
         --dry-run) dry_run=1 ;;
+        --headless) headless=1 ;;
         --setup-only) setup_only=1 ;;
         --agent|--cwd|--effort)
             [ "$#" -ge 2 ] || usage_error "$1 needs a value"
@@ -203,6 +207,7 @@ while [ "$#" -gt 0 ]; do
     esac
     shift
 done
+(( ! (headless && setup_only) )) || usage_error "--headless and --setup-only cannot be combined"
 [ -n "$task" ] || [ "$list_only" -eq 1 ] || usage_error "no task file given"
 [ "$list_only" -eq 0 ] || [ -z "$task" ] || usage_error "--list takes no task"
 if [ "$seen_cwd" -eq 1 ] && [ -z "$cwd_opt" ]; then
@@ -766,7 +771,7 @@ else
         die "$task: line $l_session: session $session, but no program to resume it with: add" \
             "'**Harness: claude-code**', '**Harness: codex**' or '**Harness: cursor**' to the header," \
             "or pass --agent claude|codex|cursor"
-    if [ "$agent" = "omp" ]; then
+    if [ "$agent" = "omp" ] && (( ! headless )); then
         die "$task: line $l_session: git dispatch cannot resume an omp session; resume it in omp" \
             "itself, or set Implementer Session ID to unassigned to start a new omp session"
     fi
@@ -776,6 +781,41 @@ case "$agent" in
     cursor) agent_bin=agent ;;
     *) agent_bin=$agent ;;
 esac
+
+if (( headless )); then
+    case "$agent" in
+        claude) permission_key=dispatch.headless.claudePermissionMode ;;
+        codex)  permission_key=dispatch.headless.codexSandbox ;;
+        *) die "--headless is not supported for $agent" ;;
+    esac
+    permission=$(git -C "$main" config --get "$permission_key") && [ -n "$permission" ] ||
+        die "--headless requires $permission_key; set it with git config"
+    case "$agent/$permission" in
+        claude/acceptEdits|claude/auto|claude/manual|claude/dontAsk|claude/plan|codex/read-only|codex/workspace-write) ;;
+        *) die "$permission_key: unsupported headless permission '$permission'" ;;
+    esac
+    codex_config=()
+    if [ "$agent" = codex ]; then
+        while IFS= read -r -d '' setting; do
+            case "$setting" in
+                *bypassPermissions*|*danger-full-access*|*--dangerously-*|*--yolo*|sandbox_mode=*)
+                    die "dispatch.headless.codexConfig cannot override or bypass the configured sandbox" ;;
+                [a-zA-Z_]*=*) codex_config+=(-c "$setting") ;;
+                *) die "dispatch.headless.codexConfig requires a key=value setting" ;;
+            esac
+        done < <(git -C "$main" config --null --get-all dispatch.headless.codexConfig)
+    fi
+    for arg in "${agent_args[@]}"; do
+        case "$arg" in
+            --dangerously-*|--allow-dangerously-*|--yolo|--permission-mode*|--allowedTools*|--allowed-tools*|\
+            --settings*|--sandbox*|-s*|--add-dir*|--config*|-c*|--profile*|--approve-for-me|--full-auto)
+                die "--headless permissions come from git config; agent argument '$arg' is not allowed" ;;
+            --ephemeral|--no-session-persistence|--output-format*|--output-last-message*|-o*|--fork-session)
+                die "--headless requires a logged, resumable session; agent argument '$arg' is not allowed" ;;
+        esac
+    done
+    command -v python3 >/dev/null || die "--headless needs python3 to read the worker's event stream"
+fi
 
 # Checked against the agent that will run, not against a union: 'claude --effort ultra' is not a
 # level claude has, and a typo must not reach any agent to be rejected -- or quietly ignored.
@@ -856,12 +896,35 @@ fi
 # Codex has no effort flag; its -c takes a TOML value, so the level goes in as a quoted string.
 codex_effort=(-c "model_reasoning_effort=\"$effort\"")
 
-if [ "$resume" -eq 1 ]; then
-    if [ -n "$report_line" ]; then
-        message="Continue task: $task_ref - read it from the end."
+wt="$root/$repo@$slug"
+if [ "$resume" -eq 0 ]; then
+    message="Task: $task_ref"
+elif [ -n "$report_line" ]; then
+    message="Continue task: $task_ref - read it from the end."
+else
+    message="Follow-up task: $task_ref"
+fi
+
+if (( headless )); then
+    message+=$'\nYou are running headless; nobody can answer a question mid-turn. If you are blocked or need a decision, write the question in the task file under your report, set the status you would otherwise set, and stop.'
+    log_dir="$wt/claude-tmp/dispatch"
+    stamp=$(date -u +%Y%m%dT%H%M%S.%NZ) || die "cannot get UTC time for the dispatch log"
+    log_path="$log_dir/$stamp-$slug.jsonl"
+    last_message="${log_path%.jsonl}-last.txt"
+    if [ "$agent" = claude ]; then
+        argv=(claude -p --effort "$effort")
+        (( ! resume )) || argv+=(--resume "$session")
+        argv+=(--permission-mode "$permission" --verbose --output-format stream-json)
+        argv+=("${agent_args[@]}" "$message")
     else
-        message="Follow-up task: $task_ref"
+        # -s belongs to exec, even on resume.
+        argv=(codex exec -s "$permission" "${codex_config[@]}" "${codex_effort[@]}")
+        (( ! resume )) || argv+=(resume)
+        argv+=(--json -o "$last_message" "${agent_args[@]}")
+        (( ! resume )) || argv+=("$session")
+        argv+=("$message")
     fi
+elif [ "$resume" -eq 1 ]; then
     if [ "$agent" = "claude" ]; then
         argv=(claude --effort "$effort" --resume "$session" "${agent_args[@]}" "$message")
     elif [ "$agent" = "cursor" ]; then
@@ -874,7 +937,6 @@ if [ "$resume" -eq 1 ]; then
         argv=(codex resume "${codex_effort[@]}" -C "$agent_cwd" "${agent_args[@]}" "$session" "$message")
     fi
 else
-    message="Task: $task_ref"
     if [ "$agent" = "claude" ]; then
         argv=(claude --effort "$effort" "${agent_args[@]}" "$message")
     elif [ "$agent" = "omp" ] || [ "$agent" = "cursor" ]; then
@@ -886,7 +948,6 @@ fi
 
 # --- the checkout ---------------------------------------------------------------------------
 
-wt="$root/$repo@$slug"
 branch="task/$slug"
 
 # The worktree git knows at $wt, and where $branch is checked out, from the same listing.
@@ -1098,6 +1159,17 @@ setup_summary() {
 
 if [ "$setup_only" -eq 0 ]; then
     echo "$SELF: cwd: $agent_cwd"
+    if (( headless )); then
+        echo "$SELF: agent: $agent${model:+ (model $model)}"
+        (( ! resume )) || echo "$SELF: session: $session"
+        echo "$SELF: log: $log_path"
+        if (( dry_run )); then
+            echo "$SELF: $permission_key=$permission"
+            for ((i=1; i<${#codex_config[@]}; i+=2)); do
+                printf '%s: dispatch.headless.codexConfig=%q\n' "$SELF" "${codex_config[i]}"
+            done
+        fi
+    fi
     echo "$SELF: exec: $(quote "${argv[@]}")"
 fi
 
@@ -1216,6 +1288,118 @@ if [ "$setup_only" -eq 1 ]; then
     exit 0
 fi
 cd -- "$agent_cwd" || die "cannot enter $agent_cwd"
+if (( headless )); then
+    if [ -L "$wt/claude-tmp" ] || [ -L "$log_dir" ]; then
+        die "headless logs require a directory in the checkout: $log_dir"
+    fi
+    mkdir -p -- "$log_dir" || die "cannot create dispatch log directory: $log_dir"
+    if ! git -C "$wt" check-ignore -q -- "$log_path" || ! git -C "$wt" check-ignore -q -- "$last_message"; then
+        echo "$SELF: WARNING: dispatch logs are not ignored; check with $(quote git -C "$wt" check-ignore -v -- "$log_path" "$last_message")" >&2
+    fi
+    # Reserve both names without overwriting an earlier run. Keep worker transcripts private.
+    (umask 077; set -C; : > "$log_path" && : > "$last_message") || die "cannot reserve dispatch logs for $log_path"
+
+    # Record the init event as it arrives, before a worker can commit its report. tee keeps the
+    # original stream for inspection even when an event is malformed or the task cannot be updated.
+    read_events() {
+        python3 - "$agent" "$session" "$task_given" "$last_message" "$UUID_RE" "${model:+${model_impl[$model]}}" 3<&0 <<'PY'
+import fcntl
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+agent, session, task, last_message, uuid_pattern, implementer = sys.argv[1:]
+harness = b"claude-code" if agent == "claude" else b"codex"
+
+def record_session(session_id):
+    path = Path(task).resolve(strict=True)
+    # Concurrent starts can see the same unassigned draft. Serialize the read/replace and
+    # keep the first recorded identity. A directory lock survives replacing the file.
+    directory = os.open(path.parent, os.O_RDONLY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        lines = path.read_bytes().splitlines(keepends=True)
+        wanted = {b"Implementer Session ID": session_id.encode("ascii"), b"Harness": harness}
+        if implementer:
+            wanted[b"Implementer"] = os.fsencode(implementer)
+        found = {}
+        for n in range(2, len(lines)):
+            if not lines[n].strip():
+                break
+            match = re.fullmatch(rb"\*\*([^*:]+): *(.*?) *\*\*[ \t]*(?:\r?\n)?", lines[n])
+            if not match or match[1] not in wanted:
+                continue
+            key, old = match.groups()
+            if key in found:
+                raise ValueError(f"duplicate {key.decode()} in header")
+            if key != b"Implementer" and old not in (b"unassigned", wanted[key]):
+                raise ValueError(f"task already names a different {key.decode()}")
+            found[key] = n
+            lines[n] = lines[n][:match.start(2)] + wanted[key] + lines[n][match.end(2):]
+        sid_line = found[b"Implementer Session ID"]
+        newline = b"\r\n" if lines[2].endswith(b"\r\n") else b"\n"
+        lines[sid_line:sid_line] = [b"**" + k + b": " + v + b"**" + newline
+                                    for k, v in wanted.items() if k not in found]
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+            try:
+                tmp.writelines(lines)
+                tmp.flush()
+                shutil.copymode(path, tmp.name)
+                os.replace(tmp.name, path)
+            finally:
+                Path(tmp.name).unlink(missing_ok=True)
+    finally:
+        os.close(directory)
+
+for line in os.fdopen(3, "rb"):
+    try:
+        event = json.loads(line)
+    except (ValueError, UnicodeError):
+        continue
+    if not isinstance(event, dict):
+        continue
+    kind = event.get("type")
+    if agent == "claude" and kind == "result" and isinstance(event.get("result"), str):
+        try:
+            Path(last_message).write_text(event["result"] + "\n", encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            print(f"git-dispatch: WARNING: cannot save last message: {exc}", file=sys.stderr)
+    if session != "unassigned":
+        continue
+    if agent == "claude" and kind == "system" and event.get("subtype") == "init":
+        candidate = event.get("session_id")
+    elif agent == "codex" and kind in ("thread.started", "session.started"):
+        candidate = event.get("thread_id") or event.get("session_id")
+    else:
+        continue
+    if isinstance(candidate, str) and re.fullmatch(uuid_pattern, candidate):
+        session = candidate
+        print(f"git-dispatch: session: {session}", flush=True)
+        try:
+            record_session(session)
+        except (OSError, ValueError, KeyError) as exc:
+            print(f"git-dispatch: WARNING: cannot record session {session} in {task}: {exc}", file=sys.stderr)
+
+if session == "unassigned":
+    print(f"git-dispatch: WARNING: no session ID in worker stream; task header left alone: {task}", file=sys.stderr)
+PY
+    }
+    [ -n "$model" ] || unset GIT_DISPATCH_IMPLEMENTER
+    env "${worker_env[@]}" "${argv[@]}" </dev/null | tee -- "$log_path" | read_events
+    statuses=("${PIPESTATUS[@]}")
+    (( statuses[1] == 0 && statuses[2] == 0 )) || echo "$SELF: WARNING: could not fully log or read the worker stream" >&2
+    echo "$SELF: worker exit: ${statuses[0]}"
+    if [ -s "$last_message" ]; then
+        head -n 5 -- "$last_message"
+    else
+        echo "$SELF: WARNING: worker produced no last message; see $log_path" >&2
+    fi
+    exit "${statuses[0]}"
+fi
 if [ -n "$model" ]; then
     exec env "${worker_env[@]}" "${argv[@]}"
 fi
