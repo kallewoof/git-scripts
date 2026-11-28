@@ -588,7 +588,7 @@ test the fix rather than the property.
 # git dispatch
 
 ```
-git dispatch [--dry-run] [--setup-only | --headless] [--agent NAME] [--effort LEVEL] [--cwd DIR] <task file> [-- <args...>]
+git dispatch [--dry-run] [--setup-only | --headless] [--interrupted] [--agent NAME] [--effort LEVEL] [--cwd DIR] <task file> [-- <args...>]
 ```
 
 In interactive mode, everything after a `--` following the task file goes verbatim to the agent program. For a task whose
@@ -627,7 +627,7 @@ dedicated project directory can name another one with `dispatch.root` (below).
 never read, because a task file that describes the format quotes a header of its own:
 
 ```
-**Status: Pending**                                  line 3; only Pending or Returned is dispatched
+**Status: Pending**                                  line 3; Pending or Returned (In Progress: --interrupted)
 **Implementer: <display name>**                      exact configured display name on resume
 **Harness: claude-code**                             or "codex", "omp", "cursor", or "unassigned"; omp cannot resume
 **Implementer Session ID: 82ea4726-...**             or "unassigned"
@@ -655,12 +655,14 @@ git dir (and, for a submodule, from its `core.worktree`).
 |               | `codex resume -c model_reasoning_effort="high" -C <project root> <id> 'Follow-up task: ...'` |
 |               | `agent --resume <id> 'Follow-up task: ...'` (cursor; its program is `agent`)            |
 | a UUID + a report | the same, with `'Continue task: terea/context/TASK_<name>.md - read it from the end.'` |
+| In Progress + `--interrupted` | the same, with `'Continue task: … - your session was interrupted (reboot or crash). …'` |
 
 **Three messages, for three situations.** With no session, it is a new task for a new worker (`Task:`).
 With a session and no report, it is a new task CO routed to an existing worker (`Follow-up task:`). With a
 session and a report already in the file, it is *the same task continued*, for example a `Blocked` task CO
 answered and set back to `Pending`, or a `Returned` one. That worker has the task in context already, and
-what is new is at the end (`Continue task: … - read it from the end.`).
+what is new is at the end (`Continue task: … - read it from the end.`). A fourth, for an `In Progress` task resumed
+with `--interrupted`, tells the worker its own session was cut off (below).
 
 A report is a line that is exactly `## Report` or `## Report <n>` (trailing blanks allowed), at column 0,
 after the header, and **outside a fenced code block**. A spec quotes the headings it asks for, and it does
@@ -693,6 +695,32 @@ add the line, or pass `--agent`.
 `--agent` contradicting a present Harness is refused. omp starts a session (`omp 'Task: …'`) but git
 dispatch cannot resume one, so a session ID with `Harness: omp` is refused: resume it in omp itself, or set
 the ID to `unassigned` to start a new omp session.
+
+**Resuming an interrupted worker.** A reboot or crash can kill a worker mid-task, leaving its task
+`In Progress` with its session ID and its checkout intact. `git dispatch --interrupted <task>` resumes that
+session exactly as it would a `Returned` one: the same checkout, reused as it is; the same model, Harness
+and `--agent` rules; the same cwd. The message is the continuation one, saying what happened:
+
+```
+Continue task: terea/context/TASK_<name>.md - your session was interrupted (reboot or crash). Read it from
+the end, and re-check anything that was running when it stopped.
+```
+
+`--interrupted` is required, because a worker that is still running must not be resumed: two processes in
+one session corrupt it. Dispatch cannot tell reliably whether the worker is gone. A new session's ID
+appears in no process's command line (only a resumed one's does), and Codex keeps no record of which
+process holds a session, so a process check would miss exactly the common case. A check that can be
+wrong is worse than the operator's word, so the flag is that word. Without it, an `In Progress` task is
+refused with that reason. With it, dispatch still refuses:
+
+- an `In Progress` task with `Implementer Session ID: unassigned` (flag or not): there is nothing to resume;
+- a missing checkout: dispatch would otherwise create a new, empty one where the worker's work should be;
+- a Harness that cannot resume (omp), headless or not;
+- any other status: `--interrupted` on a `Pending` or `Returned` task is refused, not ignored.
+
+With `dispatch.trackTask`, an interrupted resume commits nothing: the worker's own uncommitted edits to its
+task file are not a return, and they stay as the worker left them. `--dry-run`, `--setup-only` and
+`--headless` work as they do for any resume.
 
 A new session (no session ID) starts the Harness's program if one is named, otherwise `claude`. `--agent`
 picks the program when there is no Harness, and must agree with one that is there. A session ID has to be a UUID. Anything else would reach `claude --resume` as a picker
@@ -733,7 +761,23 @@ line asking an unattended worker to put any blocking question in its task report
 Claude runs with `-p --verbose --output-format stream-json`. Codex runs with `exec --json`
 and receives the sandbox on `exec`, including for `exec resume`. Each
 `dispatch.headless.codexConfig` value becomes a separate `-c key=value` argument.
-Codex applies its usual trust check to the launch directory.
+
+**Headless Codex starts in the task's checkout,** not the project root. `codex exec` refuses to start
+outside a git repository (`Not inside a trusted directory and --skip-git-repo-check was not specified`),
+and the project root usually is not one. Dispatch passes `exec -C <checkout>` and starts the process
+there, for a new session and `exec resume` alike, and never `--skip-git-repo-check`. `--cwd DIR` still
+names the directory, and `-C` follows it. The prompt names the task file from there: `context/TASK_<name>.md`
+when it is in the checkout (`dispatch.moveTask`, `dispatch.trackTask`), its absolute path otherwise. One
+more line says where the worker starts and that paths given from the dispatch root resolve against it, so
+a worker told to work in `<repo>@<slug>` knows it is already there. Interactive Codex is unchanged.
+
+The start directory is Codex's writable workspace. With `workspace-write`, dispatch adds an
+`--add-dir` for each thing a worker started there must write but could not. One is the checkout's own
+git directory (`<main>/.git/worktrees/<name>`), which Codex keeps read-only even inside a configured
+writable root. The other is the task file's directory, when the task file is outside the checkout. A
+`read-only` sandbox gets neither. The common git directory (objects, refs, hooks) is still yours to grant,
+below. Before a new worktree exists, the preview names the git directory git will give it; should git
+choose another name, dispatch passes the real one and prints the corrected command.
 
 Headless mode requires an explicit permission setting and rejects bypass modes, including
 `bypassPermissions` and `danger-full-access`. Use Git config and the harness's own settings
@@ -750,15 +794,15 @@ Dispatch uses Python 3 to read session events. For a new session it writes the U
 to the task header when the ID arrives, along with the display name for a configured model.
 If the stream has no valid ID, dispatch warns and leaves the header alone.
 To continue in a terminal, run `claude --resume <id>` or `codex resume <id>` from the printed cwd.
-A later `git dispatch <task>` on a Pending or Returned task also restores its configured model
-environment and sends the usual follow-up or continuation prompt.
+A later `git dispatch <task>` on a Pending or Returned task (or `--interrupted` on an In Progress one)
+also restores its configured model environment and sends the usual follow-up or continuation prompt.
 
 ### Permissions for worktree commits
 
 Tested on Linux with Codex 0.172.0 and Claude Code 2.1.332, using linked scratch worktrees.
-From the usual dispatch cwd (the worktree's parent), Codex with plain `workspace-write` failed
-at `<main>/.git/worktrees/<checkout>/index.lock` with `Read-only file system`.
-Granting the common Git directory as the sole extra writable root let the worker commit.
+Codex with plain `workspace-write` failed at `<main>/.git/worktrees/<checkout>/index.lock` with
+`Read-only file system`. Grant the common Git directory as an extra writable root; dispatch adds the
+checkout's own git directory (above), and with both the worker commits on its branch.
 Find the absolute path with `git rev-parse --path-format=absolute --git-common-dir` in the repository.
 
 ```sh
@@ -768,9 +812,10 @@ git config --add dispatch.headless.codexConfig \
 
 A scratch pre-commit hook that wrote outside those roots failed at its cache file with
 `Read-only file system`. Adding the cache directory to the **same array** let the resumed
-worker complete the commit. When Codex started **inside the linked worktree** via its cwd,
-the common-directory grant still left `index.lock` read-only. The successful runs used
-the parent directory and `git -C <checkout>`.
+worker complete the commit. With Codex started **inside the linked worktree**, the
+common-directory grant alone still left `index.lock` read-only: Codex protects the
+workspace's own git directory even inside a granted root. Naming that directory itself
+(`<main>/.git/worktrees/<checkout>`) as a writable root lifted it, which is why dispatch adds it.
 
 Claude's `acceptEdits` run reported `This command requires approval` for
 `git commit --allow-empty -m probe`. Adding `Bash(git commit --allow-empty -m probe)` to

@@ -5,7 +5,7 @@
 # file LICENSE or http://www.opensource.org/licenses/mit-license.php.
 
 # Usage:
-#   git dispatch [--dry-run] [--setup-only | --headless] [--agent NAME] [--effort LEVEL] [--cwd DIR] <task file> [-- <args...>]
+#   git dispatch [--dry-run] [--setup-only | --headless] [--interrupted] [--agent NAME] [--effort LEVEL] [--cwd DIR] <task file> [-- <args...>]
 #
 #   Read a task file (<project root>/<repo>/context/TASK_<name>.md), set up its checkout
 #   (<project root>/<repo>@<slug> on task/<slug>, from its 'Checkout: <repo>@<slug>' line), and
@@ -20,6 +20,8 @@
 #                        agent --resume <id> 'Follow-up task: ...'
 #                        the program named by the 'Harness' line: claude-code, codex or cursor
 #     ... and a report ->  'Continue task: <path> - read it from the end.'
+#     In Progress, with --interrupted -> the same resume, with 'Continue task: <path> - your
+#                        session was interrupted (reboot or crash). Read it from the end, ...'
 #
 #   A session id with a '## Report' (or '## Report <n>') heading in the file, outside a fenced code
 #   block, is the same task continued: the worker already has it, and what is new is at the end.
@@ -43,6 +45,10 @@
 #                claude takes low, medium, high, xhigh or max; codex takes those or ultra
 #                (whether the model offers a level is the model's business). omp and cursor take
 #                none, so --effort with either is refused rather than dropped.
+#   --interrupted Resume an In Progress task whose worker died (reboot, crash). Required because
+#                whether that worker is still running cannot be told reliably, and a second worker
+#                in one session corrupts it. Refused for any other status, without a session id,
+#                without the checkout, and for omp.
 #   --cwd DIR    Start or resume the agent in DIR instead of the project root, for sessions
 #                started elsewhere before this tool existed. The message then names the task
 #                file relative to DIR.
@@ -54,7 +60,9 @@
 #
 # Every agent starts in the project root, because a session is found for resuming from where it
 # was started (Claude Code before v2.1.223; Codex asks when the directories differ), and the
-# project root is the one directory that outlives every task's worktree. See README.md.
+# project root is the one directory that outlives every task's worktree. See README.md. The
+# exception is headless Codex: 'codex exec' refuses a directory outside a git repository, so it
+# starts in the task's checkout (exec -C <checkout>).
 #
 # The project root is the directory of the main checkout, unless `git config dispatch.root`
 # names another one. That directory must already exist, and it must not be the main checkout
@@ -83,7 +91,8 @@
 # The reviewer commits a git mv into dispatch.archiveDir (default history/tasks) before collect.
 # Setup summary prefixes stay unchanged; add:, commit:, link: none and unlink: describe new steps.
 #
-# A new headless session records its ID and harness in the task. Only Pending or Returned is dispatched. An
+# A new headless session records its ID and harness in the task. Only Pending or Returned is dispatched
+# (In Progress with --interrupted). An
 # existing worktree is reused (trackTask may commit notes); a task/<slug> branch without its worktree is
 # refused. Validation runs before the first change; a trackTask commit refusal rolls setup back.
 # Every refusal exits 1 naming its cause.
@@ -112,7 +121,7 @@ usage() {
 Usage:
   git dispatch --list
                 List root-wide tasks and drafts: repository, slug, status, session, task-path (TSV).
-  git dispatch [--dry-run] [--setup-only | --headless] [--agent NAME] [--effort LEVEL] [--cwd DIR] <task file> [-- <args...>]
+  git dispatch [--dry-run] [--setup-only | --headless] [--interrupted] [--agent NAME] [--effort LEVEL] [--cwd DIR] <task file> [-- <args...>]
                 Set up the task's checkout (<repo>@<slug>, on task/<slug>) and start or resume
                 its worker in the project root (the main checkout's parent, or dispatch.root).
   --dry-run     Print the root and where it came from, the worktree command, the agent's
@@ -120,6 +129,13 @@ Usage:
   --headless    Run one Claude or Codex turn and log it under <checkout>/claude-tmp/dispatch/.
                 Set dispatch.headless.claudePermissionMode or dispatch.headless.codexSandbox.
                 Add Codex overrides with repeated dispatch.headless.codexConfig entries.
+                Codex starts in the checkout (exec -C), since exec refuses a non-repository;
+                with workspace-write, the checkout's git directory and, if outside it, the
+                task file's directory are added with --add-dir.
+  --interrupted Resume an In Progress task whose worker was interrupted (reboot, crash), in
+                its session and checkout, telling it so. Dispatch cannot tell reliably whether
+                that worker still runs, and two workers in one session corrupt it, so this
+                flag is the operator's word that it does not.
   --setup-only Prepare the checkout and task file, then stop before cd/exec. Print the
                 checkout, task-path, cwd, exact prompt and informational exec argv.
                 With --dry-run, preview the same setup without changing anything.
@@ -159,7 +175,7 @@ usage_error() {
     exit 2
 }
 
-list_only=0 headless=0
+list_only=0 headless=0 interrupted=0
 dry_run=0 setup_only=0 agent_opt="" cwd_opt="" task="" seen_agent=0 seen_cwd=0
 effort=$DEFAULT_EFFORT seen_effort=0
 agent_args=()
@@ -169,6 +185,7 @@ while [ "$#" -gt 0 ]; do
         --dry-run) dry_run=1 ;;
         --headless) headless=1 ;;
         --setup-only) setup_only=1 ;;
+        --interrupted) interrupted=1 ;;
         --agent|--cwd|--effort)
             [ "$#" -ge 2 ] || usage_error "$1 needs a value"
             case "$1" in
@@ -572,8 +589,12 @@ known=0
 for s in "${STATUSES[@]}"; do [ "$s" = "$status" ] && known=1; done
 [ "$known" -eq 1 ] || die "$task: line 3: unknown status '$status'"
 case "$status" in
-    Pending|Returned) ;;
-    *) die "$task: line 3: status is '$status'; only a Pending or Returned task is dispatched" ;;
+    Pending|Returned)
+        [ "$interrupted" -eq 0 ] ||
+            die "$task: line 3: status is '$status'; --interrupted resumes only an In Progress task" ;;
+    "In Progress") ;;
+    *) die "$task: line 3: status is '$status'; only a Pending or Returned task is dispatched" \
+           "(or an In Progress one with --interrupted)" ;;
 esac
 
 for key in "Implementer Session ID" "Checkout"; do
@@ -584,6 +605,18 @@ session=${field[Implementer Session ID]}
 checkout=${field[Checkout]}
 l_session=${field_line[Implementer Session ID]}
 l_checkout=${field_line[Checkout]}
+
+# An In Progress task is one a worker holds. Resuming it is safe only once that worker is gone: two
+# processes in one session interleave its transcript. Whether it is gone cannot be told reliably --
+# a new session's id is in no process's argv, and Codex keeps no pid file -- so the operator says so.
+if [ "$status" = "In Progress" ]; then
+    [ "$session" != unassigned ] ||
+        die "$task: line $l_session: status is 'In Progress' with no Implementer Session ID; there is" \
+            "no session to resume. Set the status to Pending to start a new worker"
+    [ "$interrupted" -eq 1 ] ||
+        die "$task: line 3: status is 'In Progress'; its worker may still be running, and a second" \
+            "worker in the same session corrupts it. If it was interrupted (reboot or crash), pass --interrupted"
+fi
 
 [[ "$checkout" =~ ^([^@]+)@([^@]+)$ ]] ||
     die "$task: line $l_checkout: malformed Checkout '$checkout' (expected '<repo>@<slug>')"
@@ -771,7 +804,7 @@ else
         die "$task: line $l_session: session $session, but no program to resume it with: add" \
             "'**Harness: claude-code**', '**Harness: codex**' or '**Harness: cursor**' to the header," \
             "or pass --agent claude|codex|cursor"
-    if [ "$agent" = "omp" ] && (( ! headless )); then
+    if [ "$agent" = "omp" ] && (( ! headless || interrupted )); then
         die "$task: line $l_session: git dispatch cannot resume an omp session; resume it in omp" \
             "itself, or set Implementer Session ID to unassigned to start a new omp session"
     fi
@@ -842,6 +875,16 @@ fi
 
 (cd -- "$agent_cwd" && PATH=$worker_path command -v "$agent_bin") > /dev/null 2>&1 || die "'$agent_bin' is not on PATH"
 
+wt="$root/$repo@$slug"
+# 'codex exec' refuses to start outside a git repository ("Not inside a trusted directory"), and the
+# project root usually is not one. A headless Codex worker therefore starts in its checkout, on a new
+# session and a resume alike. --cwd still names the directory explicitly.
+codex_in_checkout=0
+if (( headless )) && [ "$agent" = codex ] && [ -z "$cwd_opt" ]; then
+    codex_in_checkout=1
+    agent_cwd=$wt
+fi
+
 # The task file as the agent will see it from where it starts: relative when it is below that
 # directory (<repo>/context/TASK_<name>.md from the project root), absolute otherwise. A
 # dispatch.root that is not a parent of the main checkout, or a --cwd that is not, names the
@@ -896,9 +939,11 @@ fi
 # Codex has no effort flag; its -c takes a TOML value, so the level goes in as a quoted string.
 codex_effort=(-c "model_reasoning_effort=\"$effort\"")
 
-wt="$root/$repo@$slug"
 if [ "$resume" -eq 0 ]; then
     message="Task: $task_ref"
+elif [ "$interrupted" -eq 1 ]; then
+    message="Continue task: $task_ref - your session was interrupted (reboot or crash). Read it from the"
+    message+=" end, and re-check anything that was running when it stopped."
 elif [ -n "$report_line" ]; then
     message="Continue task: $task_ref - read it from the end."
 else
@@ -907,6 +952,10 @@ fi
 
 if (( headless )); then
     message+=$'\nYou are running headless; nobody can answer a question mid-turn. If you are blocked or need a decision, write the question in the task file under your report, set the status you would otherwise set, and stop.'
+    if [ "$codex_in_checkout" -eq 1 ]; then
+        message+=$'\n'"You start in the task's checkout, $wt, which is $repo@$slug in the dispatch root"
+        message+=" ($root). Paths the task gives from the dispatch root resolve against $root."
+    fi
     log_dir="$wt/claude-tmp/dispatch"
     stamp=$(date -u +%Y%m%dT%H%M%S.%NZ) || die "cannot get UTC time for the dispatch log"
     log_path="$log_dir/$stamp-$slug.jsonl"
@@ -917,8 +966,27 @@ if (( headless )); then
         argv+=(--permission-mode "$permission" --verbose --output-format stream-json)
         argv+=("${agent_args[@]}" "$message")
     else
-        # -s belongs to exec, even on resume.
-        argv=(codex exec -s "$permission" "${codex_config[@]}" "${codex_effort[@]}")
+        # -C, -s and --add-dir belong to exec, even on resume.
+        argv=(codex exec -C "$agent_cwd" -s "$permission")
+        if [ "$permission" = workspace-write ]; then
+            # The start directory is the writable workspace. Codex keeps a workspace's own git
+            # directory read-only, even inside a configured writable root, so a worker started in
+            # its checkout could not commit; the checkout's git directory (under the common one) is
+            # granted by name. The task file is the worker's to write: its directory is granted
+            # when it is outside the start directory.
+            if [ "$codex_in_checkout" -eq 1 ]; then
+                # Before the worktree exists, the name git will give it; checked once it does.
+                # Anything at $wt that is not the task's worktree is refused below, with its reason.
+                wt_gitdir=$(git -C "$wt" rev-parse --absolute-git-dir 2>/dev/null) ||
+                    wt_gitdir="$common/worktrees/${wt##*/}"
+                argv+=(--add-dir "$wt_gitdir")
+            fi
+            case "$task_given" in
+                "$agent_cwd"/*) ;;
+                *) argv+=(--add-dir "$(dirname -- "$task_given")") ;;
+            esac
+        fi
+        argv+=("${codex_config[@]}" "${codex_effort[@]}")
         (( ! resume )) || argv+=(resume)
         argv+=(--json -o "$last_message" "${agent_args[@]}")
         (( ! resume )) || argv+=("$session")
@@ -982,6 +1050,9 @@ if [ "$wt_known" -eq 1 ]; then
 else
     [ ! -e "$wt" ] && [ ! -L "$wt" ] ||
         die "$wt exists but is not a worktree of $main"
+    [ "$interrupted" -eq 0 ] ||
+        die "$task: In Progress, but its checkout $wt does not exist; there is no work to resume." \
+            "Restore the worktree, or set the status to Pending to start over"
     [ -z "$branch_at" ] ||
         die "branch $branch is checked out at $branch_at, not at $wt"
     [ "$branch_exists" -eq 0 ] ||
@@ -1064,7 +1135,8 @@ if [ "$track_task" -eq 1 ]; then
     commit_message="Dispatch ${task_base%.md}"
     if [ "$create" -eq 1 ] || ! git -C "$wt" cat-file -e "HEAD:$task_rel" 2>/dev/null; then
         task_commit=1
-    elif ! git -C "$wt" diff --quiet HEAD -- "$task_rel"; then
+    elif [ "$interrupted" -eq 0 ] && ! git -C "$wt" diff --quiet HEAD -- "$task_rel"; then
+        # An interrupted worker's own edits to its task are not a return; they stay uncommitted.
         task_commit=1
         commit_message="Return ${task_base%.md}"
     fi
@@ -1102,6 +1174,8 @@ quote() {
 
 if [ "$resume" -eq 0 ]; then
     how="new session"
+elif [ "$interrupted" -eq 1 ]; then
+    how="resume $session with $agent, interrupted (--interrupted)"
 elif [ -n "$report_line" ]; then
     how="resume $session with $agent, continuing: a report at line $report_line"
 else
@@ -1198,6 +1272,13 @@ if [ "$create" -eq 1 ]; then
             remove_new_worktree || die "worktree add failed; cannot remove new $wt / $branch; $failure_outcome"
         fi
         die "git worktree add failed; $failure_outcome"
+    fi
+    if [ -n "${wt_gitdir:-}" ]; then
+        actual_gitdir=$(git -C "$wt" rev-parse --absolute-git-dir) || die "cannot read the git directory of $wt"
+        if [ "$actual_gitdir" != "$wt_gitdir" ]; then
+            for i in "${!argv[@]}"; do [ "${argv[i]}" != "$wt_gitdir" ] || argv[i]=$actual_gitdir; done
+            echo "$SELF: git directory: $actual_gitdir; exec: $(quote "${argv[@]}")"
+        fi
     fi
 fi
 # Keep the draft/link until the commit succeeds. In an existing worktree, undo only

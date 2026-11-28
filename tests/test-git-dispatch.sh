@@ -445,10 +445,15 @@ test7() {
     begin test7 "only Pending and Returned are dispatched; every other status is refused"
     new_project t7
     local task="$MAIN/context/TASK_st.md" s
-    for s in "Proposal" "In Progress" "Finished" "Author Verified" "Blocked" "Closed"; do
+    for s in "Proposal" "Finished" "Author Verified" "Blocked" "Closed"; do
         write_task "$task" "$s" "unassigned" "unassigned" "terea@st"
         refused "status '$s'" "line 3: status is '$s'" "$task"
+        # Catches --interrupted opening the gate to every status, not only In Progress.
+        refused "status '$s' with --interrupted" "line 3: status is '$s'" --interrupted "$task"
     done
+    # In Progress with a session is still refused without --interrupted: its worker may be alive.
+    write_task "$task" "In Progress" "unassigned" "$ID1" "terea@st" claude-code
+    refused "status 'In Progress'" "line 3: status is 'In Progress'; its worker may still be running" "$task"
     write_task "$task" "Pendingg" "unassigned" "unassigned" "terea@st"
     refused "an unknown status" "unknown status 'Pendingg'" "$task"
 
@@ -2197,7 +2202,8 @@ assert_eq 'preview exit' 0 "$STATUS"
 assert_eq 'preview changes nothing' "$before" "$(snapshot)"
 assert_contains 'preview shows sandbox config' 'dispatch.headless.codexSandbox=workspace-write' "$OUT"
 assert_contains 'preview names additional config' 'dispatch.headless.codexConfig=' "$OUT"
-base_args=(codex exec -s workspace-write -c "$roots" -c 'model="sample"' -c 'model_reasoning_effort="ultra"')
+# --cwd still names the start directory, which -C repeats; nothing is granted, since the task file is below it.
+base_args=(codex exec -C "$D" -s workspace-write -c "$roots" -c 'model="sample"' -c 'model_reasoning_effort="ultra"')
 log=$(dispatch_log)
 prompt=$'Task: proj/terea@exec/context/TASK_headless.md\n'"$headless_line"
 printf -v quoted '%q ' "${base_args[@]}" --json -o "${log%.jsonl}-last.txt" "$prompt"
@@ -2281,6 +2287,207 @@ done
 git -C "$MAIN" config dispatch.headless.claudePermissionMode acceptEdits
 refused 'passthrough bypass flag' 'permissions come from git config' --headless "$T" -- --dangerously-skip-permissions
 
+interrupted_msg=' - your session was interrupted (reboot or crash). Read it from the end, and re-check anything that was running when it stopped.'
+
+begin test_interrupted_resume "an interrupted In Progress task resumes its session in its checkout, saying so"
+new_project "$CURRENT"
+wt="$ROOT/terea@int"
+git -C "$MAIN" worktree add -q "$wt" -b task/int master
+echo half > "$wt/half.txt"
+wt_before=$(git -C "$wt" rev-parse HEAD; git -C "$wt" status --porcelain --untracked-files=all)
+T="$MAIN/context/TASK_int.md"
+# Catches an In Progress resume that drops the interrupted message, or resumes outside the root.
+write_task "$T" "In Progress" "Claude Opus 5.5" "$ID1" terea@int claude-code
+run_dispatch --interrupted "$T"
+assert_eq 'claude: exits 0' 0 "$STATUS"
+assert_eq 'claude resumes its session, told it was interrupted' \
+    "claude|--effort|high|--resume|$ID1|Continue task: terea/context/TASK_int.md$interrupted_msg" "$(agent_argv)"
+assert_eq 'claude resumes in the project root' "$ROOT" "$(agent_cwd)"
+assert_contains 'the summary names the interrupted resume' "(In Progress, resume $ID1 with claude, interrupted" "$OUT"
+rm -f "$LOG"
+# Catches Codex taking a different path (no -C, or the follow-up message) for an interrupted task.
+write_task "$T" "In Progress" "gpt-6-astra" "$ID2" terea@int codex
+run_dispatch --interrupted "$T"
+assert_eq 'codex resumes its session with -C <root>, told it was interrupted' \
+    "codex|resume|-c|model_reasoning_effort=\"high\"|-C|$ROOT|$ID2|Continue task: terea/context/TASK_int.md$interrupted_msg" \
+    "$(agent_argv)"
+rm -f "$LOG"
+# Catches the Harness or --agent rules being skipped on this path: --agent must agree with Harness.
+refused 'codex Harness contradicted by --agent' "Harness is 'codex'; --agent claude contradicts it" --interrupted --agent claude "$T"
+write_task "$T" "In Progress" "Cursor" "$ID1" terea@int cursor
+run_dispatch --interrupted "$T"
+assert_eq 'cursor resumes its chat, told it was interrupted' \
+    "agent|--resume|$ID1|Continue task: terea/context/TASK_int.md$interrupted_msg" "$(agent_argv)"
+rm -f "$LOG"
+# Catches a report in the file turning the interrupted message back into the plain continue one.
+write_task "$T" "In Progress" "Claude Opus 5.5" "$ID1" terea@int claude-code
+printf '\n## Report\n\nhalf done\n' >> "$T"
+run_dispatch --interrupted --effort max "$T"
+assert_eq 'a report keeps the interrupted message; --effort still applies' \
+    "claude|--effort|max|--resume|$ID1|Continue task: terea/context/TASK_int.md$interrupted_msg" "$(agent_argv)"
+assert_eq 'the checkout is reused untouched' "$wt_before" \
+    "$(git -C "$wt" rev-parse HEAD; git -C "$wt" status --porcelain --untracked-files=all)"
+rm -f "$LOG"
+
+begin test_interrupted_refusals "what cannot be resumed, or may still be running, is refused with its reason"
+new_project "$CURRENT"
+T="$MAIN/context/TASK_ref.md"
+# Catches starting a fresh worker (or resuming nothing) for an In Progress task with no session.
+write_task "$T" "In Progress" "Claude Opus 5.5" unassigned terea@ref claude-code
+refused 'no session, with --interrupted' 'no session to resume' --interrupted "$T"
+refused 'no session, without it' 'no session to resume' "$T"
+# Catches an interrupted resume creating a new, empty worktree in place of the worker's checkout.
+write_task "$T" "In Progress" "Claude Opus 5.5" "$ID1" terea@ref claude-code
+refused 'missing checkout' "In Progress, but its checkout $ROOT/terea@ref does not exist" --interrupted "$T"
+refused 'missing checkout, dry run' "In Progress, but its checkout $ROOT/terea@ref does not exist" --dry-run --interrupted "$T"
+# Catches the live-worker guard: without the flag, a session that may still be running is not resumed.
+git -C "$MAIN" worktree add -q "$ROOT/terea@ref" -b task/ref master
+refused 'no --interrupted' 'pass --interrupted' "$T"
+refused 'no --interrupted, dry run' 'pass --interrupted' --dry-run "$T"
+refused 'no --interrupted, headless' 'pass --interrupted' --headless "$T"
+# Catches omp being handed a session it cannot resume, headless or not.
+write_task "$T" "In Progress" "omp" "$ID1" terea@ref omp
+refused 'omp' 'git dispatch cannot resume an omp session' --interrupted "$T"
+refused 'omp, headless' 'git dispatch cannot resume an omp session' --interrupted --headless "$T"
+# Catches --interrupted changing what a Pending or Returned task gets.
+for s in Pending Returned; do
+    write_task "$T" "$s" "Claude Opus 5.5" "$ID1" terea@ref claude-code
+    refused "--interrupted on $s" "--interrupted resumes only an In Progress task" --interrupted "$T"
+done
+
+begin test_interrupted_preview "--dry-run and --headless resume an interrupted task like any other"
+new_project "$CURRENT"
+wt="$ROOT/terea@prev"
+git -C "$MAIN" worktree add -q "$wt" -b task/prev master
+T="$MAIN/context/TASK_prev.md"
+write_task "$T" "In Progress" "Claude Opus 5.5" "$ID1" terea@prev claude-code
+before=$(snapshot)
+# Catches a preview that changes something, or shows a different argv than the run.
+run_dispatch --dry-run --interrupted "$T"
+assert_eq 'preview exits 0' 0 "$STATUS"
+assert_eq 'preview changes nothing' "$before" "$(snapshot)"
+printf -v quoted '%q ' claude --effort high --resume "$ID1" "Continue task: terea/context/TASK_prev.md$interrupted_msg"
+assert_contains 'preview shows the interrupted argv' "exec: ${quoted% }" "$OUT"
+git -C "$MAIN" config dispatch.headless.claudePermissionMode acceptEdits
+git -C "$MAIN" config dispatch.headless.codexSandbox workspace-write
+export DISPATCH_TEST_STREAM="$D/events"
+printf '{"type":"result","result":"resumed"}\n' > "$DISPATCH_TEST_STREAM"
+header_before=$(sed -n 3,9p "$T")
+# Catches headless losing the interrupted message, or re-recording a session it already has.
+run_dispatch --headless --interrupted "$T"
+assert_eq 'headless claude exits 0' 0 "$STATUS"
+check_headless_argv claude -p --effort high --resume "$ID1" --permission-mode acceptEdits --verbose --output-format stream-json \
+    "Continue task: terea/context/TASK_prev.md$interrupted_msg"$'\n'"$headless_line"
+assert_eq 'the header is left as it was' "$header_before" "$(sed -n 3,9p "$T")"
+write_task "$T" "In Progress" "gpt-6-astra" "$ID2" terea@prev codex
+gitdir=$(git -C "$wt" rev-parse --absolute-git-dir)
+note="You start in the task's checkout, $wt, which is terea@prev in the dispatch root ($ROOT). Paths the task gives from the dispatch root resolve against $ROOT."
+run_dispatch --headless --interrupted "$T"
+log=$(dispatch_log)
+# Catches headless Codex resuming in the project root, where 'codex exec' refuses to start.
+check_headless_argv codex exec -C "$wt" -s workspace-write --add-dir "$gitdir" --add-dir "$MAIN/context" \
+    -c 'model_reasoning_effort="high"' resume --json -o "${log%.jsonl}-last.txt" "$ID2" \
+    "Continue task: $MAIN/context/TASK_prev.md$interrupted_msg"$'\n'"$headless_line"$'\n'"$note"
+assert_eq 'headless codex runs in the checkout' "$wt" "$(agent_cwd)"
+unset DISPATCH_TEST_STREAM
+
+begin test_interrupted_tracked "an interrupted tracked task commits nothing: the worker's edits are not a return"
+new_project "$CURRENT"
+git -C "$MAIN" config dispatch.root "$ROOT"
+git -C "$MAIN" config dispatch.trackTask true
+T="$MAIN/context/TASK_trk.md"
+write_task "$T" Pending unassigned unassigned terea@trk claude-code
+run_dispatch "$T"
+assert_eq 'first dispatch exits 0' 0 "$STATUS"
+T="$ROOT/terea@trk/context/TASK_trk.md"
+head_before=$(git -C "$ROOT/terea@trk" rev-parse HEAD)
+sed -i "s/^\*\*Status: Pending\*\*/**Status: In Progress**/; s/Session ID: unassigned/Session ID: $ID1/" "$T"
+echo 'notes mid-task' >> "$T"
+sum=$(sha1sum < "$T")
+rm -f "$LOG"
+# Catches the worker's own uncommitted task edits being committed as "Return TASK_trk".
+run_dispatch --interrupted "$T"
+assert_eq 'tracked interrupted resume exits 0' 0 "$STATUS"
+assert_eq 'no commit on the task branch' "$head_before" "$(git -C "$ROOT/terea@trk" rev-parse HEAD)"
+assert_eq 'the task file is as the worker left it' "$sum" "$(sha1sum < "$T")"
+assert_eq 'resumes with the checkout-relative task path' \
+    "claude|--effort|high|--resume|$ID1|Continue task: terea@trk/context/TASK_trk.md$interrupted_msg" "$(agent_argv)"
+
+begin test_headless_codex_checkout "headless Codex starts in its checkout, where exec accepts it, and can write what it must"
+new_project "$CURRENT"
+git -C "$MAIN" config dispatch.headless.codexSandbox workspace-write
+T="$MAIN/context/TASK_cx.md"
+wt="$ROOT/terea@cx"
+write_task "$T" Pending unassigned unassigned terea@cx codex
+export DISPATCH_TEST_STREAM="$D/events"
+printf '{"type":"thread.started","thread_id":"%s"}\n' "$ID2" > "$DISPATCH_TEST_STREAM"
+note="You start in the task's checkout, $wt, which is terea@cx in the dispatch root ($ROOT). Paths the task gives from the dispatch root resolve against $ROOT."
+run_dispatch --dry-run --headless "$T"
+log=$(dispatch_log)
+printf -v quoted '%q ' codex exec -C "$wt" -s workspace-write --add-dir "$MAIN/.git/worktrees/terea@cx" \
+    --add-dir "$MAIN/context" -c 'model_reasoning_effort="high"' --json -o "${log%.jsonl}-last.txt" \
+    "Task: $MAIN/context/TASK_cx.md"$'\n'"$headless_line"$'\n'"$note"
+# Catches a preview that names a git directory other than the one the new worktree will have.
+assert_contains 'preview names the checkout and its future git directory' "exec: ${quoted% }" "$OUT"
+run_dispatch --headless "$T"
+log=$(dispatch_log)
+gitdir=$(git -C "$wt" rev-parse --absolute-git-dir)
+assert_eq 'the predicted git directory is the real one' "$MAIN/.git/worktrees/terea@cx" "$gitdir"
+# Catches a new headless Codex session starting in the project root (exec refuses a non-repository).
+check_headless_argv codex exec -C "$wt" -s workspace-write --add-dir "$gitdir" --add-dir "$MAIN/context" \
+    -c 'model_reasoning_effort="high"' --json -o "${log%.jsonl}-last.txt" \
+    "Task: $MAIN/context/TASK_cx.md"$'\n'"$headless_line"$'\n'"$note"
+assert_eq 'the worker process starts in the checkout' "$wt" "$(agent_cwd)"
+assert_eq 'a checkout inside a git repository' "$wt" "$(git -C "$wt" rev-parse --show-toplevel)"
+# Catches a prompt path that is right from the project root but not from where the worker starts.
+path=$(sed -n '1s/^Task: //p' < <(tr '\0' '\n' < "$LOG.argv" | grep '^Task: '))
+(cd "$wt" && [ -f "$path" ]) && ok 'the prompt path resolves from the checkout' || fail "prompt path '$path' from $wt"
+assert_contains 'the session is recorded' "**Implementer Session ID: $ID2**" "$(cat "$T")"
+run_dispatch --headless "$T"
+log=$(dispatch_log)
+# Catches a resume taking the old path (no -C) while a new session takes the new one.
+check_headless_argv codex exec -C "$wt" -s workspace-write --add-dir "$gitdir" --add-dir "$MAIN/context" \
+    -c 'model_reasoning_effort="high"' resume --json -o "${log%.jsonl}-last.txt" "$ID2" \
+    "Follow-up task: $MAIN/context/TASK_cx.md"$'\n'"$headless_line"$'\n'"$note"
+# Catches write grants being added under a read-only sandbox.
+git -C "$MAIN" config dispatch.headless.codexSandbox read-only
+run_dispatch --headless "$T"
+log=$(dispatch_log)
+check_headless_argv codex exec -C "$wt" -s read-only -c 'model_reasoning_effort="high"' resume --json \
+    -o "${log%.jsonl}-last.txt" "$ID2" "Follow-up task: $MAIN/context/TASK_cx.md"$'\n'"$headless_line"$'\n'"$note"
+# Catches the interactive Codex path changing along with the headless one.
+unset DISPATCH_TEST_STREAM
+rm -f "$LOG"
+run_dispatch "$T"
+assert_eq 'interactive codex still resumes from the project root' \
+    "codex|resume|-c|model_reasoning_effort=\"high\"|-C|$ROOT|$ID2|Follow-up task: terea/context/TASK_cx.md" "$(agent_argv)"
+assert_eq '... in the project root' "$ROOT" "$(agent_cwd)"
+
+begin test_headless_codex_tracked "a tracked task is named from the checkout, and needs only the git directory granted"
+new_project "$CURRENT"
+git -C "$MAIN" config dispatch.root "$ROOT"
+git -C "$MAIN" config dispatch.trackTask true
+git -C "$MAIN" config dispatch.headless.codexSandbox workspace-write
+T="$MAIN/context/TASK_tc.md"
+wt="$ROOT/terea@tc"
+write_task "$T" Pending unassigned unassigned terea@tc codex
+# A stale git directory under the predicted name makes git pick another one for the new worktree.
+mkdir -p "$MAIN/.git/worktrees/terea@tc"
+export DISPATCH_TEST_STREAM="$D/events"
+printf '{"type":"thread.started","thread_id":"%s"}\n' "$ID2" > "$DISPATCH_TEST_STREAM"
+run_dispatch --headless "$T"
+log=$(dispatch_log)
+gitdir=$(git -C "$wt" rev-parse --absolute-git-dir)
+note="You start in the task's checkout, $wt, which is terea@tc in the dispatch root ($ROOT). Paths the task gives from the dispatch root resolve against $ROOT."
+[ "$gitdir" != "$MAIN/.git/worktrees/terea@tc" ] && ok 'git chose another git directory' || fail 'fixture: same git directory'
+# Catches granting the predicted git directory instead of the one git actually created.
+check_headless_argv codex exec -C "$wt" -s workspace-write --add-dir "$gitdir" \
+    -c 'model_reasoning_effort="high"' --json -o "${log%.jsonl}-last.txt" \
+    "Task: context/TASK_tc.md"$'\n'"$headless_line"$'\n'"$note"
+assert_contains 'the corrected argv is printed' "git directory: $gitdir" "$OUT"
+[ -f "$wt/context/TASK_tc.md" ] && ok 'context/TASK_tc.md resolves from the checkout' || fail 'tracked task path'
+unset DISPATCH_TEST_STREAM
+
 echo
 echo "== behaviour -> test mapping =="
 echo "38. setup-only creates, moves, links; prompts match normal argv ....... test38"
@@ -2324,6 +2531,12 @@ echo "34. leading and trailing -- together pass agent arguments ............. te
 echo "35. empty trailing -- adds no arguments ............................... test35"
 echo "36. two task files keep the existing error messages ................... test36"
 echo "37. without trailing --, the exact command stays unchanged ............ test37"
+echo "In Progress + --interrupted resumes claude, codex, cursor ............ test_interrupted_resume"
+echo "no session, no checkout, no flag, omp: refused with the reason ........ test_interrupted_refusals"
+echo "--dry-run and --headless with --interrupted ........................... test_interrupted_preview"
+echo "an interrupted tracked task commits nothing ........................... test_interrupted_tracked"
+echo "headless Codex starts in its checkout; grants; prompt path ............ test_headless_codex_checkout"
+echo "tracked headless Codex: checkout-relative path; actual git dir ........ test_headless_codex_tracked"
 echo
 TESTS_ERRORED=0
 for t in "${ORDER[@]}"; do
