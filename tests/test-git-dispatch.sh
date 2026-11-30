@@ -6,7 +6,7 @@
 #
 # Test suite for git-dispatch. Builds throwaway project roots under a temp dir -- a super-project
 # holding a repo's main checkout, and sibling worktrees -- and puts fake 'claude', 'codex',
-# 'omp' and 'agent' (cursor's program) first on a PATH that holds no real one. Each fake records
+# 'omp', 'opencode' and 'agent' (cursor's program) first on a PATH that holds no real one. Each fake records
 # its cwd and argv to a file and exits. No test starts a real agent, and nothing outside the temp
 # dir is touched. Each test names
 # the behaviour it pins -- see the final summary for the full mapping.
@@ -25,7 +25,7 @@ WORK=$(cd "$WORK" && pwd -P)
 
 # Keep the operator's configured models and commit signing out of the disposable repositories.
 export GIT_CONFIG_GLOBAL="$WORK/global"
-unset GIT_DISPATCH_IMPLEMENTER DISPATCH_TEST_TOKEN DISPATCH_TEST_LITERAL DISPATCH_TEST_STREAM DISPATCH_TEST_EXIT
+unset GIT_DISPATCH_IMPLEMENTER DISPATCH_TEST_TOKEN DISPATCH_TEST_LITERAL DISPATCH_TEST_STREAM DISPATCH_TEST_EXIT DISPATCH_TEST_HEADER DISPATCH_TEST_OC_VERSION
 
 TESTS_RUN=0
 TESTS_FAILED=0
@@ -73,9 +73,17 @@ begin() {
 
 FAKEBIN="$WORK/bin"
 mkdir -p "$FAKEBIN"
-for agent in claude codex omp agent; do
+for agent in claude codex omp agent opencode; do
     cat > "$FAKEBIN/$agent" <<'EOF'
 #!/bin/bash
+if [ "${0##*/}" = opencode ]; then
+    if [ "${1:-}" = --version ]; then
+        echo "${DISPATCH_TEST_OC_VERSION:-opencode v2.4.3}"
+        exit 0
+    fi
+    [ -z "${DISPATCH_TEST_HEADER:-}" ] || cp -- "$DISPATCH_TEST_HEADER" "$AGENT_LOG.header"
+    printf '%s' "${OPENCODE_CONFIG_CONTENT:-}" > "$AGENT_LOG.config"
+fi
 {
     echo "cwd=$(pwd -P)"
     for key in GIT_DISPATCH_IMPLEMENTER DISPATCH_TEST_TOKEN DISPATCH_TEST_LITERAL; do
@@ -104,7 +112,11 @@ if [ -n "${DISPATCH_TEST_STREAM:-}" ]; then
             shift
         done
     fi
-    cat -- "$DISPATCH_TEST_STREAM"
+    if [ "${0##*/}" = opencode ]; then
+        sed "s/<id>/$3/g" "$DISPATCH_TEST_STREAM"
+    else
+        cat -- "$DISPATCH_TEST_STREAM"
+    fi
     echo 'worker stderr' >&2
     exit "${DISPATCH_TEST_EXIT:-0}"
 fi
@@ -243,6 +255,240 @@ refused() {
 ID1="82ea4726-1c2b-4d5e-9f00-0123456789ab"
 ID2="0b1c2d3e-4f50-4a6b-8c7d-8e9fa0b1c2d3"
 
+# Use a private global config so a real operator's model definitions cannot affect the fixtures.
+model_project() {
+    export GIT_CONFIG_GLOBAL="$WORK/$CURRENT.gitconfig"
+    new_project "$CURRENT"
+    T="$MAIN/context/TASK_model.md"
+    git -C "$MAIN" config dispatch.root "$ROOT"
+    git -C "$MAIN" config dispatch.moveTask true
+    git config --global dispatch.model.local.v1.harness codex
+    git config --global dispatch.model.local.v1.implementer "Global Name"
+    git config --global --add dispatch.model.local.v1.env "DISPATCH_TEST_TOKEN=global"
+    git config --global --add dispatch.model.local.v1.env 'DISPATCH_TEST_LITERAL=a b=$x'
+    git -C "$MAIN" config dispatch.model.local.v1.harness claude-code
+    git -C "$MAIN" config dispatch.model.local.v1.implementer "Local Model"
+    git -C "$MAIN" config --add dispatch.model.local.v1.env "DISPATCH_TEST_TOKEN=private-test-value"
+    write_task "$T" Pending unassigned unassigned terea@model
+}
+
+server_project() {
+    model_project
+    export SERVER_FIXTURES="$D"
+    SERVER_URL='https://fixture.invalid'
+    git -C "$MAIN" config dispatch.model.local.v1.server "$SERVER_URL"
+    git -C "$MAIN" config dispatch.model.local.v1.server-model 'wanted'
+    cat > "$D/models" <<'JSON'
+{"data":[{"id":"wanted-next","status":{"args":["-c","8192"]}},
+         {"id":"wanted","status":{"value":"unloaded","args":["--parallel","2","--ctx-size","262144"]}}]}
+JSON
+}
+
+cat > "$FAKEBIN/curl" <<'CURL'
+#!/bin/bash
+url=${!#}
+printf '%s\n' "$url" >> "$SERVER_FIXTURES/requests"
+while [ "$#" -gt 1 ]; do
+    if [ "$1" = --max-time ]; then echo "$2" >> "$SERVER_FIXTURES/timeouts"; fi
+    shift
+done
+case "$url" in
+    https://fixture.invalid/v1/models) file=models ;;
+    https://fixture.invalid/props) file=props ;;
+    *) exit 22 ;;
+esac
+[ -f "$SERVER_FIXTURES/$file" ] || exit 7
+cat "$SERVER_FIXTURES/$file"
+CURL
+chmod +x "$FAKEBIN/curl"
+
+headless_line='You are running headless; nobody can answer a question mid-turn. If you are blocked or need a decision, write the question in the task file under your report, set the status you would otherwise set, and stop.'
+check_headless_argv() {
+    if cmp -s "$LOG.argv" <(printf '%s\0' "$@"); then
+        ok "exact $1 argv, including multiline prompt"
+    else
+        fail "wrong $1 argv: $(tr '\0' '|' < "$LOG.argv")"
+    fi
+}
+dispatch_log() { sed -n 's/^git-dispatch: log: //p' <<< "$OUT"; }
+
+opencode_project() {
+    server_project
+    git -C "$MAIN" config dispatch.model.local.v1.harness opencode
+    git -C "$MAIN" config dispatch.model.local.v1.efforts xhigh,medium,low
+    wt="$ROOT/terea@model"
+    export DISPATCH_TEST_HEADER="$T"
+}
+
+opencode_sid() {
+    sed -n 's/^\*\*Implementer Session ID: \(.*\)\*\*$/\1/p' "$1"
+}
+
+opencode_tests() {
+    local previous pass sid wt pin before option flag log
+    # RD: Choosing the ID in the worker loses the session if it crashes before writing its header.
+    begin test_opencode_start "dispatch publishes a fresh native ID and the harness before every first launch"
+    opencode_project
+    previous=''
+    for pass in 1 2; do
+        write_task "$T" Pending unassigned unassigned terea@model
+        run_dispatch --agent opencode "$T"
+        assert_eq 'interactive launch succeeds' 0 "$STATUS"
+        sid=$(opencode_sid "$LOG.header")
+        [[ "$sid" =~ ^ses_[0-9a-f]{12}[a-zA-Z0-9]{14}$ && "$sid" != "$previous" ]] &&
+            ok 'fresh native session ID visible at launch' || fail 'expected fresh native ID in header at launch'
+        assert_contains 'harness visible at launch' '**Harness: opencode**' "$(cat "$LOG.header")"
+        assert_eq 'session in header matches worker argument' "opencode|$wt|-s|$sid|--prompt|Task: context/TASK_model.md" "$(agent_argv)"
+        assert_eq 'worker loads config from checkout' "$wt" "$(agent_cwd)"
+        previous=$sid
+    done
+
+    # RD: A regenerated resume ID, a stale variant or a project-root-relative prompt silently changes the next turn.
+    begin test_opencode_resume "resume restores the model and ID, and omitting effort restores its default"
+    opencode_project
+    run_dispatch --agent local.v1 --effort medium "$T"
+    sid=$(opencode_sid "$T")
+    assert_eq 'listed effort on first turn' "opencode|$wt|-s|$sid|--standalone|-m|dispatch-local.v1/wanted#medium|--prompt|Task: context/TASK_model.md" "$(agent_argv)"
+    assert_contains 'configured display name ready for resume' '**Implementer: Local Model**' "$(cat "$LOG.header")"
+    run_dispatch "$T"
+    assert_eq 'resume preserves ID, drops variant, sends follow-up' "opencode|$wt|-s|$sid|--standalone|-m|dispatch-local.v1/wanted|--prompt|Follow-up task: $wt/context/TASK_model.md" "$(agent_argv)"
+    echo '## Report' >> "$T"
+    run_dispatch --effort xhigh "$T"
+    assert_eq 'reported task continues with requested variant' "opencode|$wt|-s|$sid|--standalone|-m|dispatch-local.v1/wanted#xhigh|--prompt|Continue task: $wt/context/TASK_model.md - read it from the end." "$(agent_argv)"
+
+    write_task "$T" 'In Progress' 'Local Model' "$sid" terea@model opencode
+    run_dispatch --interrupted "$T"
+    assert_contains 'interrupted turn addresses the same session and task' \
+        "|-s|$sid|--standalone|-m|dispatch-local.v1/wanted|--prompt|Continue task: $wt/context/TASK_model.md - your session was interrupted" "$(agent_argv)"
+
+    # RD: A provider with a wrong endpoint, context, SDK or reasoning list can be accepted yet misroute every turn.
+    begin test_opencode_provider "the standalone worker gets the native OpenCode provider and explicit pins win"
+    opencode_project
+    run_dispatch --agent local.v1 "$T"
+    assert_eq 'provider launch succeeds' 0 "$STATUS"
+    python3 - "$LOG.config" "$SERVER_URL" <<'PYPROVIDER' && ok 'resolved provider inputs' || fail 'wrong provider inputs'
+import json, sys
+provider = json.load(open(sys.argv[1]))["providers"]["dispatch-local.v1"]
+assert provider["package"] == "@opencode/ai/providers/openai-compatible"
+assert provider["settings"]["baseURL"] == sys.argv[2] + "/v1"
+model = provider["models"]["wanted"]
+assert model["limit"]["context"] == 131072
+assert model["capabilities"]["reasoning"] == {"supported": True, "effort": ["xhigh", "medium", "low"]}
+PYPROVIDER
+    pin='{"providers":{"dispatch-local.v1":{"package":"@opencode/ai/providers/openai-compatible","settings":{"baseURL":"https://fixture.invalid/v1","apiKey":"private-pin"},"models":{"wanted":{"limit":{"context":4096}}}}}}'
+    git -C "$MAIN" config --add dispatch.model.local.v1.env "OPENCODE_CONFIG_CONTENT=$pin"
+    echo '{"data":[{"id":"wanted"}]}' > "$D/models"
+    run_dispatch --dry-run "$T"
+    assert_eq 'explicit config preview succeeds without inferred context' 0 "$STATUS"
+    assert_contains 'explicit config masked' 'OPENCODE_CONFIG_CONTENT=<masked>' "$OUT"
+    assert_eq 'preview contains no nested secret' '' "$(grep -F private-pin <<< "$OUT$ERR")"
+    run_dispatch "$T"
+    assert_eq 'explicit provider config wins' "$pin" "$(cat "$LOG.config")"
+
+    # RD: Printing an unrelated ID or writing the dry-run ID makes the setup preview unreliable for handoff.
+    begin test_opencode_preview "preview and setup show the exact planned command and provider"
+    opencode_project
+    before=$(snapshot)
+    for option in --dry-run --setup-only; do
+        run_dispatch "$option" --agent local.v1 "$T"
+        assert_eq "$option succeeds" 0 "$STATUS"
+        sid=$(sed -n 's/^git-dispatch: exec: .* -s \(ses_[[:alnum:]]*\) .*/\1/p' <<< "$OUT")
+        [[ "$sid" =~ ^ses_[0-9a-f]{12}[[:alnum:]]{14}$ ]] && ok 'preview ID' || fail 'missing preview ID'
+        assert_contains 'preview shows provider env' 'OPENCODE_CONFIG_CONTENT=' "$OUT"
+        assert_contains 'preview includes derived context' '131072' "$OUT"
+        assert_contains 'preview includes model argv' '-m dispatch-local.v1/wanted' "$OUT"
+        if [ "$option" = --dry-run ]; then
+            assert_eq 'dry-run leaves task and checkout intact' "$before" "$(snapshot)"
+        else
+            assert_eq 'setup records printed ID' "$sid" "$(opencode_sid "$T")"
+            assert_eq 'setup runs no worker' '(not run)' "$(agent_argv)"
+        fi
+    done
+
+    # RD: An unlisted effort may retry forever; passthrough permissions or session selection can bypass dispatch.
+    begin test_opencode_refusals "reject bad efforts, unsafe overrides, invalid session IDs and older CLIs before setup"
+    opencode_project
+    refused 'unlisted effort' 'xhigh,medium,low' --agent local.v1 --effort high "$T"
+    refused 'no model for effort' '(none)' --agent opencode --effort medium "$T"
+    git -C "$MAIN" config --unset dispatch.model.local.v1.efforts
+    refused 'model without levels' '(none)' --agent local.v1 --effort low "$T"
+    for flag in --auto --yolo --dangerously-skip-permissions --session --model; do
+        refused "$flag override" "$flag" --agent opencode "$T" -- "$flag"
+    done
+    refused 'headless auto approval' '--auto' --agent opencode --headless "$T" -- --auto
+    export DISPATCH_TEST_OC_VERSION=1.19.3
+    refused 'OpenCode 1.x' '1.19.3' --agent opencode "$T"
+    unset DISPATCH_TEST_OC_VERSION
+    write_task "$T" Returned unassigned "$ID1" terea@model opencode
+    refused 'wrong ID family' 'OpenCode session ID' "$T"
+
+    write_task "$T" Returned unassigned ses_saved terea@model
+    refused 'missing harness on OpenCode ID' 'Harness: opencode' "$T"
+
+    # RD: A named, operator-defined model can silently lose its provider or its selected effort without a server probe.
+    begin test_opencode_named "select an existing OpenCode model by its full model name"
+    model_project
+    unset DISPATCH_TEST_HEADER
+    git -C "$MAIN" config dispatch.model.local.v1.harness opencode
+    git -C "$MAIN" config dispatch.model.local.v1.opencode-model fixture/unit
+    git -C "$MAIN" config dispatch.model.local.v1.efforts medium
+    run_dispatch --agent local.v1 --effort medium "$T"
+    assert_eq 'named model starts' 0 "$STATUS"
+    assert_contains 'operator provider selected' '|-m|fixture/unit#medium|--prompt|' "$(agent_argv)"
+
+    # RD: Treating the last event as the answer loses text deltas; approving ask requests changes unattended permissions.
+    begin test_opencode_headless "JSONL preserves rejected tools and saves only the last assistant message"
+    opencode_project
+    export DISPATCH_TEST_STREAM="$D/events"
+    # The fake substitutes the chosen ID at launch, just as the real JSON renderer does.
+    cat > "$DISPATCH_TEST_STREAM" <<'JSON'
+{"type":"text","sessionID":"<id>","part":{"messageID":"old","text":"Preparing"}}
+{"type":"tool_use","sessionID":"<id>","part":{"state":{"status":"error","error":"Permission rejected"}}}
+{"type":"text","sessionID":"<id>","part":{"messageID":"answer","text":"Tool was "}}
+{"type":"text","sessionID":"<id>","part":{"messageID":"answer","text":"denied."}}
+{"type":"step_finish","sessionID":"<id>"}
+JSON
+    run_dispatch --headless --agent local.v1 --effort low "$T"
+    sid=$(opencode_sid "$LOG.header")
+    assert_eq 'headless new session' 0 "$STATUS"
+    check_headless_argv opencode run -s "$sid" --format json --standalone -m dispatch-local.v1/wanted#low \
+        $'Task: context/TASK_model.md\n'"$headless_line"
+    log=$(dispatch_log)
+    cmp -s <(sed "s/<id>/$sid/g" "$DISPATCH_TEST_STREAM") "$log" && ok 'verbatim JSONL' || fail 'incomplete JSONL'
+    assert_eq 'last message joins only final text' 'Tool was denied.' "$(cat "${log%.jsonl}-last.txt")"
+    DISPATCH_TEST_EXIT=7 run_dispatch --headless "$T"
+    assert_eq 'worker exit propagated' 7 "$STATUS"
+    check_headless_argv opencode run -s "$sid" --format json --standalone -m dispatch-local.v1/wanted \
+        "Follow-up task: $wt/context/TASK_model.md"$'\n'"$headless_line"
+    unset DISPATCH_TEST_STREAM DISPATCH_TEST_HEADER SERVER_FIXTURES
+}
+
+test_summary() {
+    TESTS_ERRORED=0
+    for t in "${ORDER[@]}"; do
+        if [ -n "${T_ERR[$t]+set}" ]; then
+            TESTS_ERRORED=$((TESTS_ERRORED + 1))
+            echo "ERROR tests/test-git-dispatch.sh::$t - BashError: ${T_ERR[$t]}"
+        elif [ -n "${T_FAIL[$t]+set}" ]; then
+            echo "FAILED tests/test-git-dispatch.sh::$t - AssertionError: ${T_FAIL[$t]}"
+        fi
+    done
+    # One line in pytest's words, which is how 'git mutate' counts what ran: a suite that executed
+    # nothing must not read as a suite that stayed green.
+    tests_red=0
+    for t in "${ORDER[@]}"; do
+        [ -n "${T_ERR[$t]+set}" ] || [ -n "${T_FAIL[$t]+set}" ] && tests_red=$((tests_red + 1))
+    done
+    echo "$((${#ORDER[@]} - tests_red)) passed, $tests_red failed ($TESTS_RUN assertions checked, $TESTS_FAILED of them unmet)"
+    [ "$TESTS_FAILED" -eq 0 ] && [ "$TESTS_ERRORED" -eq 0 ]
+}
+
+if [ "${1:-}" = --opencode-only ]; then
+    opencode_tests
+    test_summary
+    exit $?
+fi
+
 # --- test 1: a new task ---------------------------------------------------------------------
 
 test1() {
@@ -379,7 +625,7 @@ test5() {
     rm -f "$LOG"
 
     write_task "$task" "Returned" "Claude Opus 5.5" "$ID1" "terea@who"
-    refused "a session with no Harness line" "add '**Harness: claude-code**', '**Harness: codex**' or '**Harness: cursor**'" "$task"
+    refused "a session with no Harness line" "add '**Harness: claude-code**', '**Harness: codex**', '**Harness: cursor**' or '**Harness: opencode**'" "$task"
     write_task "$task" "Returned" "Claude Opus 5.5" "$ID1" "terea@who" unassigned
     refused "a session with Harness unassigned" "no program to resume it with" "$task"
     write_task "$task" "Returned" "Claude Opus 5.5" "$ID1" "terea@who" agy
@@ -1887,23 +2133,6 @@ chmod +x "$MAIN/.git/hooks/post-checkout"
 refused "checkout hook refusal" 'git worktree add failed' --setup-only "$T"
 
 
-# Use a private global config so a real operator's model definitions cannot affect the fixtures.
-model_project() {
-    export GIT_CONFIG_GLOBAL="$WORK/$CURRENT.gitconfig"
-    new_project "$CURRENT"
-    T="$MAIN/context/TASK_model.md"
-    git -C "$MAIN" config dispatch.root "$ROOT"
-    git -C "$MAIN" config dispatch.moveTask true
-    git config --global dispatch.model.local.v1.harness codex
-    git config --global dispatch.model.local.v1.implementer "Global Name"
-    git config --global --add dispatch.model.local.v1.env "DISPATCH_TEST_TOKEN=global"
-    git config --global --add dispatch.model.local.v1.env 'DISPATCH_TEST_LITERAL=a b=$x'
-    git -C "$MAIN" config dispatch.model.local.v1.harness claude-code
-    git -C "$MAIN" config dispatch.model.local.v1.implementer "Local Model"
-    git -C "$MAIN" config --add dispatch.model.local.v1.env "DISPATCH_TEST_TOKEN=private-test-value"
-    write_task "$T" Pending unassigned unassigned terea@model
-}
-
 check_model_worker() {
     assert_eq 'worker starts' 0 "$STATUS"
     assert_eq 'worker argv' "$1" "$(agent_argv)"
@@ -1990,36 +2219,6 @@ for option in --dry-run --setup-only; do
     assert_eq "$option protects secrets" '' "$(grep -F private-test-value <<< "$OUT$ERR")"
     [ "$option" != --dry-run ] || assert_eq 'dry-run changes nothing' "$before" "$(snapshot)"
 done
-
-server_project() {
-    model_project
-    export SERVER_FIXTURES="$D"
-    SERVER_URL='https://fixture.invalid'
-    git -C "$MAIN" config dispatch.model.local.v1.server "$SERVER_URL"
-    git -C "$MAIN" config dispatch.model.local.v1.server-model 'wanted'
-    cat > "$D/models" <<'JSON'
-{"data":[{"id":"wanted-next","status":{"args":["-c","8192"]}},
-         {"id":"wanted","status":{"value":"unloaded","args":["--parallel","2","--ctx-size","262144"]}}]}
-JSON
-}
-
-cat > "$FAKEBIN/curl" <<'CURL'
-#!/bin/bash
-url=${!#}
-printf '%s\n' "$url" >> "$SERVER_FIXTURES/requests"
-while [ "$#" -gt 1 ]; do
-    if [ "$1" = --max-time ]; then echo "$2" >> "$SERVER_FIXTURES/timeouts"; fi
-    shift
-done
-case "$url" in
-    https://fixture.invalid/v1/models) file=models ;;
-    https://fixture.invalid/props) file=props ;;
-    *) exit 22 ;;
-esac
-[ -f "$SERVER_FIXTURES/$file" ] || exit 7
-cat "$SERVER_FIXTURES/$file"
-CURL
-chmod +x "$FAKEBIN/curl"
 
 check_server_worker() {
     assert_eq 'worker starts' 0 "$STATUS"
@@ -2130,16 +2329,6 @@ git -C "$MAIN" config --add dispatch.model.local.v1.env 'CLAUDE_CODE_MAX_CONTEXT
 run_dispatch --dry-run --agent local.v1 "$T"
 assert_eq 'explicit context has no derivation or value in preview' 'git-dispatch: env: CLAUDE_CODE_MAX_CONTEXT_TOKENS=<masked>' \
     "$(grep 'env: CLAUDE_CODE_MAX_CONTEXT_TOKENS=' <<< "$OUT")"
-
-headless_line='You are running headless; nobody can answer a question mid-turn. If you are blocked or need a decision, write the question in the task file under your report, set the status you would otherwise set, and stop.'
-check_headless_argv() {
-    if cmp -s "$LOG.argv" <(printf '%s\0' "$@"); then
-        ok "exact $1 argv, including multiline prompt"
-    else
-        fail "wrong $1 argv: $(tr '\0' '|' < "$LOG.argv")"
-    fi
-}
-dispatch_log() { sed -n 's/^git-dispatch: log: //p' <<< "$OUT"; }
 
 begin test_headless_claude "a configured Claude turn logs its stream, publishes its ID and resumes with history"
 server_project
@@ -2488,6 +2677,8 @@ assert_contains 'the corrected argv is printed' "git directory: $gitdir" "$OUT"
 [ -f "$wt/context/TASK_tc.md" ] && ok 'context/TASK_tc.md resolves from the checkout' || fail 'tracked task path'
 unset DISPATCH_TEST_STREAM
 
+opencode_tests
+
 echo
 echo "== behaviour -> test mapping =="
 echo "38. setup-only creates, moves, links; prompts match normal argv ....... test38"
@@ -2538,20 +2729,4 @@ echo "an interrupted tracked task commits nothing ........................... te
 echo "headless Codex starts in its checkout; grants; prompt path ............ test_headless_codex_checkout"
 echo "tracked headless Codex: checkout-relative path; actual git dir ........ test_headless_codex_tracked"
 echo
-TESTS_ERRORED=0
-for t in "${ORDER[@]}"; do
-    if [ -n "${T_ERR[$t]+set}" ]; then
-        TESTS_ERRORED=$((TESTS_ERRORED + 1))
-        echo "ERROR tests/test-git-dispatch.sh::$t - BashError: ${T_ERR[$t]}"
-    elif [ -n "${T_FAIL[$t]+set}" ]; then
-        echo "FAILED tests/test-git-dispatch.sh::$t - AssertionError: ${T_FAIL[$t]}"
-    fi
-done
-# One line in pytest's words, which is how 'git mutate' counts what ran: a suite that executed
-# nothing must not read as a suite that stayed green.
-tests_red=0
-for t in "${ORDER[@]}"; do
-    [ -n "${T_ERR[$t]+set}" ] || [ -n "${T_FAIL[$t]+set}" ] && tests_red=$((tests_red + 1))
-done
-echo "$((${#ORDER[@]} - tests_red)) passed, $tests_red failed ($TESTS_RUN assertions checked, $TESTS_FAILED of them unmet)"
-[ "$TESTS_FAILED" -eq 0 ] && [ "$TESTS_ERRORED" -eq 0 ]
+test_summary

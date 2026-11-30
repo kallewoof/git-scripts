@@ -15,10 +15,11 @@
 #                        omp 'Task: ...'     (with --agent omp; no effort level, no resume)
 #                        agent 'Task: ...'   (with --agent cursor; cursor's program is 'agent',
 #                                             and it takes no effort level)
+#                        opencode <checkout> -s <id> --prompt 'Task: ...' (with --agent opencode)
 #     a session id   ->  claude --effort high --resume <id> 'Follow-up task: ...'
 #                        codex resume -c model_reasoning_effort="high" -C <cwd> <id> 'Follow-up task: ...'
 #                        agent --resume <id> 'Follow-up task: ...'
-#                        the program named by the 'Harness' line: claude-code, codex or cursor
+#                        the program named by the 'Harness' line: claude-code, codex, cursor or opencode
 #     ... and a report ->  'Continue task: <path> - read it from the end.'
 #     In Progress, with --interrupted -> the same resume, with 'Continue task: <path> - your
 #                        session was interrupted (reboot or crash). Read it from the end, ...'
@@ -40,8 +41,8 @@
 #                (omp cannot resume); for a new session, picks the agent (default claude).
 #                cursor runs the 'agent' program. Contradicting a Harness is refused.
 #   --effort L   The worker's reasoning effort, on a new session and a resume alike (default:
-#                high). The worker acts on its first message at once, so the level is always
-#                passed explicitly rather than left to whatever the agent's own setting is.
+#                high for Claude and Codex). OpenCode uses its model default unless --effort
+#                selects one of its configured levels.
 #                claude takes low, medium, high, xhigh or max; codex takes those or ultra
 #                (whether the model offers a level is the model's business). omp and cursor take
 #                none, so --effort with either is refused rather than dropped.
@@ -58,11 +59,11 @@
 #                  git dispatch context/TASK_x.md -- --sandbox danger-full-access
 #                A -- before the task still ends dispatch's options; a second -- passes args.
 #
-# Every agent starts in the project root, because a session is found for resuming from where it
+# Most agents start in the project root, because a session is found for resuming from where it
 # was started (Claude Code before v2.1.223; Codex asks when the directories differ), and the
 # project root is the one directory that outlives every task's worktree. See README.md. The
-# exception is headless Codex: 'codex exec' refuses a directory outside a git repository, so it
-# starts in the task's checkout (exec -C <checkout>).
+# exceptions are OpenCode, which reads permissions in the checkout, and headless Codex, whose
+# 'exec' requires a git repository.
 #
 # The project root is the directory of the main checkout, unless `git config dispatch.root`
 # names another one. That directory must already exist, and it must not be the main checkout
@@ -126,8 +127,8 @@ Usage:
                 its worker in the project root (the main checkout's parent, or dispatch.root).
   --dry-run     Print the root and where it came from, the worktree command, the agent's
                 argv and its cwd; change nothing.
-  --headless    Run one Claude or Codex turn and log it under <checkout>/claude-tmp/dispatch/.
-                Set dispatch.headless.claudePermissionMode or dispatch.headless.codexSandbox.
+  --headless    Run one Claude, Codex or OpenCode turn and log it under <checkout>/claude-tmp/dispatch/.
+                For Claude or Codex, set dispatch.headless.claudePermissionMode or dispatch.headless.codexSandbox.
                 Add Codex overrides with repeated dispatch.headless.codexConfig entries.
                 Codex starts in the checkout (exec -C), since exec refuses a non-repository;
                 with workspace-write, the checkout's git directory and, if outside it, the
@@ -139,7 +140,7 @@ Usage:
   --setup-only Prepare the checkout and task file, then stop before cd/exec. Print the
                 checkout, task-path, cwd, exact prompt and informational exec argv.
                 With --dry-run, preview the same setup without changing anything.
-  --agent NAME  claude (default), codex, omp, cursor or a configured model. On resume,
+  --agent NAME  claude (default), codex, omp, cursor, opencode or a configured model. On resume,
                 an exact configured Implementer restores that model and must agree with
                 --agent and Harness. Otherwise Harness selects the program (omp cannot resume).
                 cursor runs the 'agent' program. Configure a local Claude Code model with:
@@ -152,9 +153,13 @@ Usage:
                 With server and server-model set together, dispatch reads /v1/models on start
                 and resume, or /props for a plain server's context. Explicit env entries win.
                 The worker copies GIT_DISPATCH_IMPLEMENTER verbatim into Implementer.
+                For OpenCode 2.x, set the same server, server-model and implementer keys, plus:
+                  git config dispatch.model.local.harness opencode
+                  git config dispatch.model.local.efforts xhigh,medium,low
+                OpenCode starts in the checkout. Permissions live in the repository's opencode.json.
   --effort L    The worker's reasoning effort (default: high). claude: low, medium, high,
                 xhigh, max; codex: the same, or ultra. omp and cursor take none; --effort
-                with either is refused.
+                with either is refused. OpenCode uses its model default unless a listed effort is requested.
   --cwd DIR     Run the agent in DIR instead of the project root (older sessions).
   -- <args...>  After the task, pass arguments unchanged after the agent's flags and before
                 positional arguments (for codex resume: after -C <cwd>, before <session>).
@@ -306,8 +311,8 @@ inventory_field() {
         {sub(/\r$/, ""); sub(/[[:space:]]*$/, "")}
         index($0, "**" key ": ") == 1 {sub("^\\*\\*" key ": *", ""); sub(/\*\*$/, ""); print; exit}' "$1"
 }
-declare -A harness_program=([claude-code]=claude [codex]=codex [omp]=omp [cursor]=cursor)
-declare -A models model_harness model_impl model_env impl_model model_server server_model
+declare -A harness_program=([claude-code]=claude [codex]=codex [omp]=omp [cursor]=cursor [opencode]=opencode)
+declare -A models model_harness model_impl model_env impl_model model_server server_model model_efforts opencode_model
 read_models() {
     local config_fd config_pid record key value suffix name h impl
     # Git emits entries in config precedence order, separated by NUL so values stay literal.
@@ -320,13 +325,15 @@ read_models() {
         suffix=${key#dispatch.model.}
         name=${suffix%.*}
         [[ "$suffix" = *.* && "$name" =~ $NAME_RE ]] || die "invalid configured model key '$key'"
-        case "$name" in claude|codex|omp|cursor) die "configured model '$name' is a built-in agent" ;; esac
+        case "$name" in claude|codex|omp|cursor|opencode) die "configured model '$name' is a built-in agent" ;; esac
         models[$name]=1
         case "${suffix##*.}" in
             harness) model_harness[$name]=$value ;;
             implementer) model_impl[$name]=$value ;;
             server) model_server[$name]=$value ;;
             server-model) server_model[$name]=$value ;;
+            opencode-model) opencode_model[$name]=$value ;;
+            efforts) model_efforts[$name]=$value ;;
             env)
                 [[ "$value" =~ ^([a-zA-Z_][a-zA-Z_0-9]*)= ]] || die "$key requires KEY=VALUE with a shell-safe key"
                 model_env[$name.${BASH_REMATCH[1]}]=${value#*=}
@@ -350,6 +357,21 @@ read_models() {
             [[ -n "${model_server[$name]-}" && -n "${server_model[$name]-}" ]] ||
                 die "configured model '$name' requires both server and server-model"
         fi
+        if [[ -v 'opencode_model[$name]' || -v 'model_efforts[$name]' ]]; then
+            [ "$h" = opencode ] || die "configured model '$name': efforts and opencode-model require harness opencode"
+        fi
+        if [[ -v 'opencode_model[$name]' ]]; then
+            [[ "${opencode_model[$name]}" =~ ^[^/#]+/[^#]+$ && ! -v 'model_server[$name]' ]] ||
+                die "configured model '$name': opencode-model needs provider/model without server"
+        fi
+        if [ "$h" = opencode ] && [[ -v 'server_model[$name]' ]]; then
+            [[ "${server_model[$name]}" != *'#'* ]] || die "configured model '$name': server-model must omit the variant"
+            opencode_model[$name]="dispatch-$name/${server_model[$name]}"
+        fi
+        if [ -n "${model_efforts[$name]-}" ]; then
+            [[ -n "${opencode_model[$name]-}" && "${model_efforts[$name]}" =~ ^[a-zA-Z0-9_-]+(,[a-zA-Z0-9_-]+)*$ ]] ||
+                die "configured model '$name': efforts needs a model and comma-separated levels"
+        fi
         impl_model[$impl]=$name
     done
 }
@@ -358,7 +380,7 @@ select_agent_option() {
     model=""
     if [ "$seen_agent" -eq 1 ]; then
         case "$agent_opt" in
-            claude|codex|omp|cursor) ;;
+            claude|codex|omp|cursor|opencode) ;;
             *) [ -n "$agent_opt" ] && [ -n "${models[$agent_opt]-}" ] || die "unknown --agent '$agent_opt'"
                model=$agent_opt ;;
         esac
@@ -608,7 +630,7 @@ l_checkout=${field_line[Checkout]}
 
 # An In Progress task is one a worker holds. Resuming it is safe only once that worker is gone: two
 # processes in one session interleave its transcript. Whether it is gone cannot be told reliably --
-# a new session's id is in no process's argv, and Codex keeps no pid file -- so the operator says so.
+# Claude and Codex can start without an ID in argv, so the operator confirms the worker is gone.
 if [ "$status" = "In Progress" ]; then
     [ "$session" != unassigned ] ||
         die "$task: line $l_session: status is 'In Progress' with no Implementer Session ID; there is" \
@@ -652,7 +674,7 @@ import json
 import subprocess
 import sys
 
-server, model_id, pinned = sys.argv[1:]
+server, model_id, pinned, pin_key = sys.argv[1:]
 
 def refuse(message):
     sys.exit(f"git-dispatch: {message}")
@@ -731,9 +753,24 @@ elif len(models) == 1:
         size = settings.get("n_ctx")
 if type(size) is not int or size <= 0:
     refuse(f"cannot determine context for model '{model_id}' on {server}; "
-           "set CLAUDE_CODE_MAX_CONTEXT_TOKENS in its env")
+           f"set {pin_key} in its env")
 print(size)
 PY
+}
+
+opencode_config() {
+    python3 - "$@" <<'PYCONFIG'
+import json
+import sys
+
+provider, server, model, context, levels = sys.argv[1:]
+entry = {"name": model, "limit": {"context": int(context)},
+         "capabilities": {"reasoning": {"supported": True, "effort": levels.split(",") if levels else []}}}
+print(json.dumps({"providers": {provider: {
+    "name": provider, "package": "@opencode/ai/providers/openai-compatible",
+    "settings": {"baseURL": server.rstrip("/") + "/v1"}, "models": {model: entry}
+}}}, separators=(",", ":")))
+PYCONFIG
 }
 
 declare -A derived_env
@@ -745,9 +782,18 @@ if [ -n "$model" ]; then
     if [[ -v 'model_server[$model]' ]]; then
         server=${model_server[$model]}
         server_id=${server_model[$model]}
-        context=$(server_context "$server" "$server_id" "${model_env[$model.CLAUDE_CODE_MAX_CONTEXT_TOKENS]+set}") || exit 1
-        derived_env=([ANTHROPIC_BASE_URL]="$server" [ANTHROPIC_MODEL]="$server_id"
-                     [ANTHROPIC_DEFAULT_HAIKU_MODEL]="$server_id" [CLAUDE_CODE_MAX_CONTEXT_TOKENS]="$context")
+        pin_key=CLAUDE_CODE_MAX_CONTEXT_TOKENS
+        [ "$selected_agent" != opencode ] || pin_key=OPENCODE_CONFIG_CONTENT
+        context=$(server_context "$server" "$server_id" "${model_env[$model.$pin_key]+set}" "$pin_key") || exit 1
+        if [ "$selected_agent" = opencode ]; then
+            if [[ ! -v 'model_env[$model.$pin_key]' ]]; then
+                config=$(opencode_config "dispatch-$model" "$server" "$server_id" "$context" "${model_efforts[$model]-}") || exit 1
+                derived_env[OPENCODE_CONFIG_CONTENT]=$config
+            fi
+        else
+            derived_env=([ANTHROPIC_BASE_URL]="$server" [ANTHROPIC_MODEL]="$server_id"
+                         [ANTHROPIC_DEFAULT_HAIKU_MODEL]="$server_id" [CLAUDE_CODE_MAX_CONTEXT_TOKENS]="$context")
+        fi
         for key in "${!derived_env[@]}"; do
             if [[ -v 'model_env[$model.$key]' ]]; then
                 unset 'derived_env[$key]'
@@ -769,13 +815,13 @@ if [ -n "${field[Harness]+set}" ]; then
     harness=${field[Harness]}
     l_harness=${field_line[Harness]}
     case "$harness" in
-        claude-code|codex|omp|cursor) harness_agent=${harness_program[$harness]} ;;
+        claude-code|codex|omp|cursor|opencode) harness_agent=${harness_program[$harness]} ;;
         unassigned) harness="" ;;
         "") die "$task: line $l_harness: empty Harness (write 'unassigned' for none)" ;;
         *)
             if [ "$session" = "unassigned" ]; then
                 die "$task: line $l_harness: Harness '$harness' is not a program git dispatch starts" \
-                    "(claude-code, codex, omp, cursor); start it in $harness, or set Harness to unassigned"
+                    "(claude-code, codex, omp, cursor, opencode); start it in $harness, or set Harness to unassigned"
             fi
             die "$task: line $l_harness: Harness '$harness' cannot be resumed from the command line;" \
                 "resume it in $harness, or dispatch a new session"
@@ -795,15 +841,18 @@ if [ "$session" = "unassigned" ]; then
 else
     resume=1
     [ -n "$session" ] || die "$task: line $l_session: empty Implementer Session ID (write 'unassigned' for none)"
-    # Anything but a UUID is not handed over: 'claude --resume <text>' opens a picker searching
-    # for it, and a leading '-' would be read as an option.
-    [[ "$session" =~ $UUID_RE ]] ||
-        die "$task: line $l_session: Implementer Session ID '$session' is not a session UUID"
     agent=${selected_agent:-$harness_agent}
+    if [ "$agent" = opencode ]; then
+        [[ "$session" = ses* ]] || die "$task: line $l_session: OpenCode session ID must start with ses"
+    elif [[ -n "$agent" || "$session" != ses* ]]; then
+        # Claude interprets a non-UUID as a picker search or an option.
+        [[ "$session" =~ $UUID_RE ]] ||
+            die "$task: line $l_session: Implementer Session ID '$session' is not a session UUID"
+    fi
     [ -n "$agent" ] ||
         die "$task: line $l_session: session $session, but no program to resume it with: add" \
-            "'**Harness: claude-code**', '**Harness: codex**' or '**Harness: cursor**' to the header," \
-            "or pass --agent claude|codex|cursor"
+            "'**Harness: claude-code**', '**Harness: codex**', '**Harness: cursor**' or '**Harness: opencode**' to the header," \
+            "or pass --agent claude|codex|cursor|opencode"
     if [ "$agent" = "omp" ] && (( ! headless || interrupted )); then
         die "$task: line $l_session: git dispatch cannot resume an omp session; resume it in omp" \
             "itself, or set Implementer Session ID to unassigned to start a new omp session"
@@ -816,17 +865,19 @@ case "$agent" in
 esac
 
 if (( headless )); then
-    case "$agent" in
-        claude) permission_key=dispatch.headless.claudePermissionMode ;;
-        codex)  permission_key=dispatch.headless.codexSandbox ;;
-        *) die "--headless is not supported for $agent" ;;
-    esac
-    permission=$(git -C "$main" config --get "$permission_key") && [ -n "$permission" ] ||
-        die "--headless requires $permission_key; set it with git config"
-    case "$agent/$permission" in
-        claude/acceptEdits|claude/auto|claude/manual|claude/dontAsk|claude/plan|codex/read-only|codex/workspace-write) ;;
-        *) die "$permission_key: unsupported headless permission '$permission'" ;;
-    esac
+    if [ "$agent" != opencode ]; then
+        case "$agent" in
+            claude) permission_key=dispatch.headless.claudePermissionMode ;;
+            codex)  permission_key=dispatch.headless.codexSandbox ;;
+            *) die "--headless is not supported for $agent" ;;
+        esac
+        permission=$(git -C "$main" config --get "$permission_key") && [ -n "$permission" ] ||
+            die "--headless requires $permission_key; set it with git config"
+        case "$agent/$permission" in
+            claude/acceptEdits|claude/auto|claude/manual|claude/dontAsk|claude/plan|codex/read-only|codex/workspace-write) ;;
+            *) die "$permission_key: unsupported headless permission '$permission'" ;;
+        esac
+    fi
     codex_config=()
     if [ "$agent" = codex ]; then
         while IFS= read -r -d '' setting; do
@@ -855,7 +906,29 @@ fi
 # omp and cursor take no level at all. cursor's effort is a parameter of a model name, and the
 # model is not chosen here, so there is no flag to pass. Nothing is passed, and only an explicit
 # --effort is refused.
-if [ "$agent" = "omp" ] || [ "$agent" = "cursor" ]; then
+if [ "$agent" = opencode ]; then
+    opencode_flags=()
+    levels=${model:+${model_efforts[$model]-}}
+    ref=${model:+${opencode_model[$model]-}}
+    if (( seen_effort )); then
+        # OpenCode can retry forever when the model template rejects a reasoning level.
+        [[ -n "$effort" && "$effort" != *,* && ",$levels," = *",$effort,"* ]] ||
+            die "--effort '$effort' is not a level ${model:-opencode} takes (${levels:-none})"
+        ref+="#$effort"
+    fi
+    # The shared server can already be running with another dispatch's environment.
+    if [[ -n "$model" && -v 'model_env[$model.OPENCODE_CONFIG_CONTENT]' ]]; then
+        opencode_flags+=(--standalone)
+    fi
+    [ -z "$ref" ] || opencode_flags+=(-m "$ref")
+    for arg in "${agent_args[@]}"; do
+        case "$arg" in
+            --auto|--auto=*|--yolo|--yolo=*|--dangerously-skip-permissions*|--session*|-s*|--fork*|--continue*|-c|\
+            --model*|-m*|--format*|--prompt*|--server*|--worktree*|-w*)
+                die "OpenCode agent argument '$arg' overrides dispatch settings" ;;
+        esac
+    done
+elif [ "$agent" = "omp" ] || [ "$agent" = "cursor" ]; then
     [ "$seen_effort" -eq 0 ] ||
         die "--effort '$effort' is not a level $agent takes ($agent takes none)"
 else
@@ -876,6 +949,25 @@ fi
 (cd -- "$agent_cwd" && PATH=$worker_path command -v "$agent_bin") > /dev/null 2>&1 || die "'$agent_bin' is not on PATH"
 
 wt="$root/$repo@$slug"
+if [ "$agent" = opencode ]; then
+    version=$(env "${worker_env[@]}" opencode --version) || die "cannot determine OpenCode version"
+    [[ "$version" =~ ^(opencode[[:space:]]+)?v?2\.[0-9]+\.[0-9]+([-+][^[:space:]]+)?$ ]] ||
+        die "OpenCode 2.x required; found '$version'"
+    [[ -z "$cwd_opt" || "$agent_cwd" = "$wt" ]] || die "OpenCode requires its task checkout as --cwd: $wt"
+    agent_cwd=$wt
+    if (( ! resume )); then
+        session=$(python3 - <<'PYID'
+import secrets
+import string
+import time
+
+# Match OpenCode's descending 48-bit time prefix and 14 random base62 characters.
+prefix = ~((time.time_ns() // 1_000_000 << 12) + 1) & ((1 << 48) - 1)
+print(f"ses_{prefix:012x}" + "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(14)))
+PYID
+        ) || die "cannot generate OpenCode session ID"
+    fi
+fi
 # 'codex exec' refuses to start outside a git repository ("Not inside a trusted directory"), and the
 # project root usually is not one. A headless Codex worker therefore starts in its checkout, on a new
 # session and a resume alike. --cwd still names the directory explicitly.
@@ -901,6 +993,10 @@ case "$task_given" in
     "$agent_cwd"/*) task_ref=${task_given#"$agent_cwd"/} ;;
     *) task_ref=$task_given ;;
 esac
+# OpenCode restores the existing session's location, even when a follow-up has a new checkout.
+if [ "$agent" = opencode ] && (( resume )); then
+    task_ref=$task_given
+fi
 
 # A worker's report means it already worked this task: a Blocked task CO answered and set back to
 # Pending, or a Returned one. It is a heading at column 0 after the header -- '## Report' or
@@ -960,7 +1056,9 @@ if (( headless )); then
     stamp=$(date -u +%Y%m%dT%H%M%S.%NZ) || die "cannot get UTC time for the dispatch log"
     log_path="$log_dir/$stamp-$slug.jsonl"
     last_message="${log_path%.jsonl}-last.txt"
-    if [ "$agent" = claude ]; then
+    if [ "$agent" = opencode ]; then
+        argv=(opencode run -s "$session" --format json "${opencode_flags[@]}" "${agent_args[@]}" "$message")
+    elif [ "$agent" = claude ]; then
         argv=(claude -p --effort "$effort")
         (( ! resume )) || argv+=(--resume "$session")
         argv+=(--permission-mode "$permission" --verbose --output-format stream-json)
@@ -992,6 +1090,8 @@ if (( headless )); then
         (( ! resume )) || argv+=("$session")
         argv+=("$message")
     fi
+elif [ "$agent" = opencode ]; then
+    argv=(opencode "$wt" -s "$session" "${opencode_flags[@]}" "${agent_args[@]}" --prompt "$message")
 elif [ "$resume" -eq 1 ]; then
     if [ "$agent" = "claude" ]; then
         argv=(claude --effort "$effort" --resume "$session" "${agent_args[@]}" "$message")
@@ -1193,6 +1293,10 @@ if [ -n "$model" ] && (( dry_run || setup_only )); then
                 printf '%s: server context: %s tokens%s\n' "$SELF" "$context" "$source_note"
             fi
         fi
+        if [ "$agent" = opencode ] && [ "$key" = OPENCODE_CONFIG_CONTENT ] && [[ ! -v 'derived_env[$key]' ]]; then
+            printf '%s: env: %s=<masked>\n' "$SELF" "$key"
+            continue
+        fi
         case "${key^^}" in
             *TOKEN*|*KEY*|*SECRET*) printf '%s: env: %s=<masked>%s\n' "$SELF" "$key" "$source_note" ;;
             *) printf '%s: env: %s=%q%s\n' "$SELF" "$key" "${assignment#*=}" "$source_note" ;;
@@ -1237,7 +1341,7 @@ if [ "$setup_only" -eq 0 ]; then
         echo "$SELF: agent: $agent${model:+ (model $model)}"
         (( ! resume )) || echo "$SELF: session: $session"
         echo "$SELF: log: $log_path"
-        if (( dry_run )); then
+        if (( dry_run )) && [ "$agent" != opencode ]; then
             echo "$SELF: $permission_key=$permission"
             for ((i=1; i<${#codex_config[@]}; i+=2)); do
                 printf '%s: dispatch.headless.codexConfig=%q\n' "$SELF" "${codex_config[i]}"
@@ -1364,26 +1468,8 @@ if [ "$move" -eq 1 ]; then
             "the link is at $tmp_link. Rename the link ('mv $tmp_link $task_main'); $failure_outcome"
     fi
 fi
-if [ "$setup_only" -eq 1 ]; then
-    setup_summary
-    exit 0
-fi
-cd -- "$agent_cwd" || die "cannot enter $agent_cwd"
-if (( headless )); then
-    if [ -L "$wt/claude-tmp" ] || [ -L "$log_dir" ]; then
-        die "headless logs require a directory in the checkout: $log_dir"
-    fi
-    mkdir -p -- "$log_dir" || die "cannot create dispatch log directory: $log_dir"
-    if ! git -C "$wt" check-ignore -q -- "$log_path" || ! git -C "$wt" check-ignore -q -- "$last_message"; then
-        echo "$SELF: WARNING: dispatch logs are not ignored; check with $(quote git -C "$wt" check-ignore -v -- "$log_path" "$last_message")" >&2
-    fi
-    # Reserve both names without overwriting an earlier run. Keep worker transcripts private.
-    (umask 077; set -C; : > "$log_path" && : > "$last_message") || die "cannot reserve dispatch logs for $log_path"
-
-    # Record the init event as it arrives, before a worker can commit its report. tee keeps the
-    # original stream for inspection even when an event is malformed or the task cannot be updated.
-    read_events() {
-        python3 - "$agent" "$session" "$task_given" "$last_message" "$UUID_RE" "${model:+${model_impl[$model]}}" 3<&0 <<'PY'
+worker_metadata() {
+    python3 - "$1" "$agent" "$session" "$task_given" "${last_message:-}" "$UUID_RE" "${model:+${model_impl[$model]}}" 3<&0 <<'PY'
 import fcntl
 import json
 import os
@@ -1393,8 +1479,8 @@ import sys
 import tempfile
 from pathlib import Path
 
-agent, session, task, last_message, uuid_pattern, implementer = sys.argv[1:]
-harness = b"claude-code" if agent == "claude" else b"codex"
+mode, agent, session, task, last_message, uuid_pattern, implementer = sys.argv[1:]
+harness = b"claude-code" if agent == "claude" else agent.encode("ascii")
 
 def record_session(session_id):
     path = Path(task).resolve(strict=True)
@@ -1436,6 +1522,15 @@ def record_session(session_id):
     finally:
         os.close(directory)
 
+if mode == "record":
+    try:
+        record_session(session)
+    except (OSError, ValueError, KeyError) as exc:
+        sys.exit(f"git-dispatch: cannot record session {session} in {task}: {exc}")
+    sys.exit(0)
+
+last_id = None
+last_text = ""
 for line in os.fdopen(3, "rb"):
     try:
         event = json.loads(line)
@@ -1449,6 +1544,12 @@ for line in os.fdopen(3, "rb"):
             Path(last_message).write_text(event["result"] + "\n", encoding="utf-8")
         except (OSError, UnicodeError) as exc:
             print(f"git-dispatch: WARNING: cannot save last message: {exc}", file=sys.stderr)
+    if agent == "opencode" and kind == "text" and event.get("sessionID") == session:
+        part = event.get("part")
+        if isinstance(part, dict) and isinstance(part.get("text"), str) and isinstance(part.get("messageID"), str):
+            if part["messageID"] != last_id:
+                last_id, last_text = part["messageID"], ""
+            last_text += part["text"]
     if session != "unassigned":
         continue
     if agent == "claude" and kind == "system" and event.get("subtype") == "init":
@@ -1465,12 +1566,35 @@ for line in os.fdopen(3, "rb"):
         except (OSError, ValueError, KeyError) as exc:
             print(f"git-dispatch: WARNING: cannot record session {session} in {task}: {exc}", file=sys.stderr)
 
+if last_text:
+    Path(last_message).write_text(last_text + "\n", encoding="utf-8")
 if session == "unassigned":
     print(f"git-dispatch: WARNING: no session ID in worker stream; task header left alone: {task}", file=sys.stderr)
 PY
-    }
+}
+if [ "$agent" = opencode ] && (( ! resume )); then
+    worker_metadata record || exit 1
+fi
+if [ "$setup_only" -eq 1 ]; then
+    setup_summary
+    exit 0
+fi
+cd -- "$agent_cwd" || die "cannot enter $agent_cwd"
+if (( headless )); then
+    if [ -L "$wt/claude-tmp" ] || [ -L "$log_dir" ]; then
+        die "headless logs require a directory in the checkout: $log_dir"
+    fi
+    mkdir -p -- "$log_dir" || die "cannot create dispatch log directory: $log_dir"
+    if ! git -C "$wt" check-ignore -q -- "$log_path" || ! git -C "$wt" check-ignore -q -- "$last_message"; then
+        echo "$SELF: WARNING: dispatch logs are not ignored; check with $(quote git -C "$wt" check-ignore -v -- "$log_path" "$last_message")" >&2
+    fi
+    # Reserve both names without overwriting an earlier run. Keep worker transcripts private.
+    (umask 077; set -C; : > "$log_path" && : > "$last_message") || die "cannot reserve dispatch logs for $log_path"
+
+    # Record the init event as it arrives, before a worker can commit its report. tee keeps the
+    # original stream for inspection even when an event is malformed or the task cannot be updated.
     [ -n "$model" ] || unset GIT_DISPATCH_IMPLEMENTER
-    env "${worker_env[@]}" "${argv[@]}" </dev/null | tee -- "$log_path" | read_events
+    env "${worker_env[@]}" "${argv[@]}" </dev/null | tee -- "$log_path" | worker_metadata events
     statuses=("${PIPESTATUS[@]}")
     (( statuses[1] == 0 && statuses[2] == 0 )) || echo "$SELF: WARNING: could not fully log or read the worker stream" >&2
     echo "$SELF: worker exit: ${statuses[0]}"

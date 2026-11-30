@@ -591,7 +591,7 @@ test the fix rather than the property.
 git dispatch [--dry-run] [--setup-only | --headless] [--interrupted] [--agent NAME] [--effort LEVEL] [--cwd DIR] <task file> [-- <args...>]
 ```
 
-In interactive mode, everything after a `--` following the task file goes verbatim to the agent program. For a task whose
+In interactive mode, a `--` following the task file introduces arguments for the agent program. For a task whose
 Harness is Codex:
 
 ```sh
@@ -602,7 +602,7 @@ The arguments follow dispatch's own agent flags and precede the positional argum
 resume, they go after `-C <cwd>` and before `<session>`. Claude and Cursor keep `--resume <id>` together,
 then receive the extra arguments before the prompt. omp receives them before the message; dispatch
 still does not support omp resumes. Arguments remain an array: spaces, quotes, order and duplicates
-are preserved, with no parsing or validation by dispatch. The normal `exec:` line and `--dry-run` show
+are preserved. OpenCode reserves its permission, session, workspace, model and output flags for dispatch. The normal `exec:` line and `--dry-run` show
 them with the same shell quoting as the rest of the command.
 
 `git dispatch -- <task>` still ends dispatch's options before the task; use
@@ -629,8 +629,8 @@ never read, because a task file that describes the format quotes a header of its
 ```
 **Status: Pending**                                  line 3; Pending or Returned (In Progress: --interrupted)
 **Implementer: <display name>**                      exact configured display name on resume
-**Harness: claude-code**                             or "codex", "omp", "cursor", or "unassigned"; omp cannot resume
-**Implementer Session ID: 82ea4726-...**             or "unassigned"
+**Harness: claude-code**                             or "codex", "omp", "cursor", "opencode", or "unassigned"; omp cannot resume
+**Implementer Session ID: 82ea4726-...**             OpenCode uses ses_<id>; "unassigned" starts a session
 **Checkout: terea@failed-call**                      <repo>@<slug>
 ```
 
@@ -643,7 +643,7 @@ it has to be the repo the task file is in. The worktree is `<project root>/<repo
 it through any checkout resolves the same way, since the main checkout comes from the repository's common
 git dir (and, for a submodule, from its `core.worktree`).
 
-**What it runs**, in the project root:
+**What it runs**
 
 | Session ID    | Runs                                                                                     |
 | :------------ | :--------------------------------------------------------------------------------------- |
@@ -651,10 +651,12 @@ git dir (and, for a submodule, from its `core.worktree`).
 |               | `codex -c model_reasoning_effort="high" 'Task: ...'` (with `--agent codex`)             |
 |               | `omp 'Task: ...'` (with `--agent omp` or `Harness: omp`; no effort, no resume)          |
 |               | `agent 'Task: ...'` (with `--agent cursor` or `Harness: cursor`; no effort)             |
+|               | `opencode <checkout> -s <id> --prompt 'Task: ...'` (with `--agent opencode`) |
+| `ses_<id>`    | `opencode <checkout> -s <id> --prompt 'Follow-up task: ...'` |
 | a UUID        | `claude --effort high --resume <id> 'Follow-up task: terea/context/TASK_<name>.md'`      |
 |               | `codex resume -c model_reasoning_effort="high" -C <project root> <id> 'Follow-up task: ...'` |
 |               | `agent --resume <id> 'Follow-up task: ...'` (cursor; its program is `agent`)            |
-| a UUID + a report | the same, with `'Continue task: terea/context/TASK_<name>.md - read it from the end.'` |
+| session ID + a report | the same, with `'Continue task: terea/context/TASK_<name>.md - read it from the end.'` |
 | In Progress + `--interrupted` | the same, with `'Continue task: … - your session was interrupted (reboot or crash). …'` |
 
 **Three messages, for three situations.** With no session, it is a new task for a new worker (`Task:`).
@@ -672,7 +674,7 @@ end of the file, as in Markdown, and git dispatch says so on stderr instead of s
 `## Reporting`, `### Report`, ` ## Report` (indented) and `## Report 2b` are not reports. A `Returned` task
 with no report gets `Follow-up task:`: the report alone decides, and the status plays no part.
 
-**Effort is always passed, and defaults to `high`.** The worker acts on its message the moment it starts, so
+**Claude and Codex default to `high`.** The worker acts on its message the moment it starts, so
 there is no chance to notice a session running at `max` or `low` before it has spent the task that way.
 Leaving the level to the agent's own settings would make it whatever was last configured.
 `--effort LEVEL` picks another level, for a new session and a resume alike, and it is translated per
@@ -683,12 +685,19 @@ its config reference, which adds that "available levels depend on the model"). A
 including a typo, a different case, and `ultra` for Claude. omp and cursor take no effort level at all:
 nothing is passed to either, and an explicit `--effort` with one of them is refused rather than silently
 dropped. Cursor's CLI has no effort flag; effort is a parameter of a model name, and the model is not
-chosen here.
+chosen here. OpenCode uses the model default unless an explicit `--effort` selects one of the
+configured model's `efforts`.
+
+**OpenCode 2.x** starts in the task checkout. Dispatch chooses a fresh `ses_` ID and writes it and
+`Harness: opencode` to the task before launch. For a configured model it also records the implementer.
+Dry-run shows the proposed ID in the argv. Setup-only records the ID it prints for the handoff.
+OpenCode permissions live in the repository's `opencode.json`. On resume, OpenCode can restore the
+session's original location, so dispatch gives it the absolute path of the follow-up task.
 
 **Resuming a session.** An exact configured `Implementer` selects the model and its program. A
 present, assigned `Harness` must agree, and an explicit `--agent` must name that same model.
 For other implementers, `Harness` selects the program. `claude-code` resumes with `claude --resume`,
-`codex` with `codex resume`, and `cursor` with `agent --resume`. Any other Harness (`agy`, …) is
+`codex` with `codex resume`, `cursor` with `agent --resume`, and `opencode` with `opencode -s`. Any other Harness (such as `agy`) is
 refused by name: *"cannot be resumed from the command line; resume it in agy, or dispatch a new session"*.
 Without a matching model, resuming a session with a missing or unassigned Harness requires a program:
 add the line, or pass `--agent`.
@@ -707,8 +716,8 @@ the end, and re-check anything that was running when it stopped.
 ```
 
 `--interrupted` is required, because a worker that is still running must not be resumed: two processes in
-one session corrupt it. Dispatch cannot tell reliably whether the worker is gone. A new session's ID
-appears in no process's command line (only a resumed one's does), and Codex keeps no record of which
+one session corrupt it. Dispatch cannot tell reliably whether the worker is gone. Claude and Codex can start
+a session without its ID in the command line, and Codex keeps no record of which
 process holds a session, so a process check would miss exactly the common case. A check that can be
 wrong is worse than the operator's word, so the flag is that word. Without it, an `In Progress` task is
 refused with that reason. With it, dispatch still refuses:
@@ -723,7 +732,7 @@ task file are not a return, and they stay as the worker left them. `--dry-run`, 
 `--headless` work as they do for any resume.
 
 A new session (no session ID) starts the Harness's program if one is named, otherwise `claude`. `--agent`
-picks the program when there is no Harness, and must agree with one that is there. A session ID has to be a UUID. Anything else would reach `claude --resume` as a picker
+picks the program when there is no Harness, and must agree with one that is there. OpenCode accepts session IDs starting with `ses`. Other harnesses require a UUID. Other text would reach `claude --resume` as a picker
 search term, or as an option if it starts with `-`.
 
 **The checkout.** If the worktree is absent, it runs `git worktree add <root>/<repo>@<slug> -b task/<slug>
@@ -745,8 +754,8 @@ the agent's included, at a repository the task file did not name.
 
 ## Headless dispatch
 
-Use `--headless` to run one Claude Code or Codex turn from a shell without a terminal.
-Set the permission key for the harness you use in the task repository or your global Git config.
+Use `--headless` to run one Claude Code, Codex or OpenCode turn from a shell without a terminal.
+For Claude Code and Codex, set the permission key in the task repository or your global Git config.
 
 ```sh
 git config dispatch.headless.claudePermissionMode acceptEdits
@@ -761,6 +770,10 @@ line asking an unattended worker to put any blocking question in its task report
 Claude runs with `-p --verbose --output-format stream-json`. Codex runs with `exec --json`
 and receives the sandbox on `exec`, including for `exec resume`. Each
 `dispatch.headless.codexConfig` value becomes a separate `-c key=value` argument.
+
+OpenCode runs `opencode run -s <id> --format json` in the checkout. Its noninteractive runner
+rejects permission requests governed by an `ask` rule and lets the model continue. The raw JSONL
+includes tool outcomes. The sibling `-last.txt` file contains the final assistant text.
 
 **Headless Codex starts in the task's checkout,** not the project root. `codex exec` refuses to start
 outside a git repository (`Not inside a trusted directory and --skip-git-repo-check was not specified`),
@@ -779,7 +792,7 @@ writable root. The other is the task file's directory, when the task file is out
 below. Before a new worktree exists, the preview names the git directory git will give it; should git
 choose another name, dispatch passes the real one and prints the corrected command.
 
-Headless mode requires an explicit permission setting and rejects bypass modes, including
+Headless Claude and Codex require an explicit permission setting and reject bypass modes, including
 `bypassPermissions` and `danger-full-access`. Use Git config and the harness's own settings
 for permissions. Omp, Cursor and `--setup-only` are unsupported in headless mode.
 
@@ -790,10 +803,10 @@ checkout and warns if Git would show it. To see which rule matched, run
 The sibling `…-last.txt` holds the final message. Dispatch prints its first five lines and
 exits with the worker's exit code. A worker can report a blocked task and still exit zero.
 
-Dispatch uses Python 3 to read session events. For a new session it writes the UUID and harness
+Dispatch uses Python 3 to read session events. For a new Claude or Codex session it writes the UUID and harness
 to the task header when the ID arrives, along with the display name for a configured model.
 If the stream has no valid ID, dispatch warns and leaves the header alone.
-To continue in a terminal, run `claude --resume <id>` or `codex resume <id>` from the printed cwd.
+To continue in a terminal, run `claude --resume <id>`, `codex resume <id>` or `opencode -s <id>` from the printed cwd.
 A later `git dispatch <task>` on a Pending or Returned task (or `--interrupted` on an In Progress one)
 also restores its configured model environment and sends the usual follow-up or continuation prompt.
 
@@ -845,7 +858,7 @@ the last assignment in Git config order wins. Values are literal, including spac
 
 Set `server` and `server-model` together to read settings on every start, resume, and preview.
 Dispatch uses Python 3 and curl to query `GET <url>/v1/models` with a five-second timeout and
-match the exact model ID. It supplies the URL as `ANTHROPIC_BASE_URL` and the ID as both
+match the exact model ID. For Claude Code, it supplies the URL as `ANTHROPIC_BASE_URL` and the ID as both
 `ANTHROPIC_MODEL` and `ANTHROPIC_DEFAULT_HAIKU_MODEL`. Explicit `env` assignments take
 precedence for each variable.
 
@@ -853,10 +866,34 @@ For a router, dispatch reads the selected entry's `status.args`, including for a
 With fixed, split slots, `--ctx-size 262144 --parallel 2` gives 131072 tokens per request.
 Unified KV shares the pool. Dispatch accounts for a per-slot cap and a reported training limit.
 For a plain single-model server it reads `default_generation_settings.n_ctx` from `GET /props`
-directly. If the context is unavailable, pin `CLAUDE_CODE_MAX_CONTEXT_TOKENS` in `env`.
+directly. For Claude Code, pin an unavailable context with `CLAUDE_CODE_MAX_CONTEXT_TOKENS` in `env`.
 Dispatch still requires a reachable server and a listed model. Current llama.cpp enables Jinja
 by default, so omitting `--jinja` needs no warning.
 [llama.cpp server documentation](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md)
+
+For an OpenCode worker using a local OpenAI-compatible model:
+
+```sh
+git config dispatch.model.local.harness opencode
+git config dispatch.model.local.implementer '<display name>'
+git config dispatch.model.local.server '<url>'
+git config dispatch.model.local.server-model '<model>'
+git config dispatch.model.local.efforts xhigh,medium,low
+git dispatch --agent local --effort medium context/TASK_x.md
+```
+
+Dispatch generates a native OpenCode provider named `dispatch-<name>` in `OPENCODE_CONFIG_CONTENT`,
+with base URL `<url>/v1` and the probed context limit. It passes `--standalone` so the server that
+reads this configuration inherits the worker's environment. An explicit `OPENCODE_CONFIG_CONTENT`
+in the model's `env` takes precedence as a whole. Supply the same provider and model IDs in that
+configuration. Dispatch still checks the server's model list and masks the explicit JSON in previews.
+
+The optional comma-separated `efforts` lists the levels the model accepts. The same list populates
+`capabilities.reasoning.effort` in the generated model. The example passes
+`-m dispatch-local/<model>#medium`. Omitting `--effort` passes `-m dispatch-local/<model>` so the
+model's own default applies. Bare `--agent opencode` and models with no listed levels refuse explicit
+effort. To use an existing provider, set `dispatch.model.<name>.opencode-model` to `<provider>/<model>`
+and omit both server keys.
 
 Add this instruction to the repository's worker rules: **If `GIT_DISPATCH_IMPLEMENTER` is set,
 write its value verbatim as `Implementer` in the task header.** Dispatch supplies this variable
@@ -893,21 +930,21 @@ The `exec` value uses Bash `printf %q` quoting and is informational. Only consum
 successful setup when the command exits 0. `--dry-run --setup-only` prints the planned steps and
 these same fields without changing anything; its paths may not yet exist.
 
-## Why every worker starts in the project root
+## Why most workers start in the project root
 
 A session can be resumed only from where it can be found. Before Claude Code v2.1.223, `claude --resume
 <id>` looked only in the current directory's project and its git worktrees. When a Codex session's saved
 directory differs from the current one, Codex asks which to use. A follow-up task routed to the same worker
 usually builds in a *different* worktree, a new slug, and the old worktree is removed at merge. A worker
 started inside its worktree would have no directory to be resumed from. The project root never changes,
-so every worker is started there and resumed there. Its worktree is a subdirectory of where it started,
+so interactive Claude Code, Codex, omp and Cursor start there. Its worktree is a subdirectory of where it started,
 and its task file is where CO wrote it.
 
 `codex resume` also gets `-C <project root>`, so that this tool, not a saved setting, picks the directory.
 Codex's documentation says `-C` takes precedence over `tui.resume_cwd`, the setting that answers its
 "which directory?" prompt. It does not say outright that `-C` also skips the prompt.
 
-**`--cwd DIR`** starts or resumes the agent in `DIR` instead. It is meant for workers started before this
+**`--cwd DIR`** starts or resumes the agent in `DIR` instead. OpenCode requires its task checkout. It is meant for workers started before this
 tool existed, e.g. inside `rp-stack/terea`. The worktree and the agent choice are unchanged. The message
 names the task file *from `DIR`* (`Follow-up task: context/TASK_<name>.md` from inside `terea`), or
 absolutely when the file is not under `DIR`: a path relative to a directory the agent is not in would point
