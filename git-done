@@ -7,6 +7,11 @@
 # Usage:
 #   git done     Checks out master, refreshes, and cleanups
 
+if [ $# -gt 0 ]; then
+    echo "git done takes no arguments. It checks out the default branch, refreshes, and then removes merged branches"
+    exit 1
+fi
+
 branch=$(git rev-parse --abbrev-ref HEAD)
 
 # determine if we are master or main
