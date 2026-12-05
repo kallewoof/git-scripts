@@ -25,7 +25,7 @@ WORK=$(cd "$WORK" && pwd -P)
 
 # Keep the operator's configured models and commit signing out of the disposable repositories.
 export GIT_CONFIG_GLOBAL="$WORK/global"
-unset GIT_DISPATCH_IMPLEMENTER DISPATCH_TEST_TOKEN DISPATCH_TEST_LITERAL DISPATCH_TEST_STREAM DISPATCH_TEST_EXIT DISPATCH_TEST_HEADER DISPATCH_TEST_OC_VERSION
+unset OPENCODE_CONFIG_CONTENT GIT_DISPATCH_IMPLEMENTER DISPATCH_TEST_TOKEN DISPATCH_TEST_LITERAL DISPATCH_TEST_STREAM DISPATCH_TEST_EXIT DISPATCH_TEST_HEADER DISPATCH_TEST_OC_VERSION
 
 TESTS_RUN=0
 TESTS_FAILED=0
@@ -77,10 +77,31 @@ for agent in claude codex omp agent opencode; do
     cat > "$FAKEBIN/$agent" <<'EOF'
 #!/bin/bash
 if [ "${0##*/}" = opencode ]; then
-    if [ "${1:-}" = --version ]; then
+    if [ "$#" = 1 ] && [ "$1" = --version ]; then
         echo "${DISPATCH_TEST_OC_VERSION:-opencode v2.4.3}"
         exit 0
     fi
+    check_flags() {
+        local cmd=tui flag
+        if [ "${1:-}" = run ]; then cmd=run; shift; fi
+        while (( $# )); do
+            flag=${1%%=*}
+            case "$cmd/$flag" in
+                */--) break ;;
+                */--standalone|*/--auto|*/--continue|*/-c|*/--print-logs|*/--wizard|*/--help|*/-h|*/--version|*/-v|\
+                run/--fork|run/--worktree|run/-w|run/--archived|run/--thinking) ;;
+                */--server|*/--session|*/-s|*/--log-level|*/--completions|tui/--prompt|\
+                run/--model|run/-m|run/--agent|run/--format|run/--file|run/-f|run/--title)
+                    if [[ "$1" != *=* ]]; then
+                        (( $# >= 2 )) || { echo "Missing value for $flag" >&2; return 2; }
+                        shift
+                    fi ;;
+                */-*) echo "Unrecognized flag: $flag in opencode $cmd" >&2; return 2 ;;
+            esac
+            shift
+        done
+    }
+    check_flags "$@" || exit $?
     [ -z "${DISPATCH_TEST_HEADER:-}" ] || cp -- "$DISPATCH_TEST_HEADER" "$AGENT_LOG.header"
     printf '%s' "${OPENCODE_CONFIG_CONTENT:-}" > "$AGENT_LOG.config"
 fi
@@ -324,6 +345,10 @@ opencode_sid() {
     sed -n 's/^\*\*Implementer Session ID: \(.*\)\*\*$/\1/p' "$1"
 }
 
+opencode_worker_model() {
+    python3 -c 'import json, sys; print(json.load(sys.stdin)["model"])' < "$LOG.config"
+}
+
 opencode_tests() {
     local previous pass sid wt pin before option flag log
     # RD: Choosing the ID in the worker loses the session if it crashes before writing its header.
@@ -348,18 +373,21 @@ opencode_tests() {
     opencode_project
     run_dispatch --agent local.v1 --effort medium "$T"
     sid=$(opencode_sid "$T")
-    assert_eq 'listed effort on first turn' "opencode|$wt|-s|$sid|--standalone|-m|dispatch-local.v1/wanted#medium|--prompt|Task: context/TASK_model.md" "$(agent_argv)"
+    assert_eq 'first turn argv' "opencode|$wt|-s|$sid|--standalone|--prompt|Task: context/TASK_model.md" "$(agent_argv)"
+    assert_eq 'generated provider and variant selected' 'dispatch-local.v1/wanted#medium' "$(opencode_worker_model)"
     assert_contains 'configured display name ready for resume' '**Implementer: Local Model**' "$(cat "$LOG.header")"
     run_dispatch "$T"
-    assert_eq 'resume preserves ID, drops variant, sends follow-up' "opencode|$wt|-s|$sid|--standalone|-m|dispatch-local.v1/wanted|--prompt|Follow-up task: $wt/context/TASK_model.md" "$(agent_argv)"
+    assert_eq 'resume preserves ID, drops variant, sends follow-up' "opencode|$wt|-s|$sid|--standalone|--prompt|Follow-up task: $wt/context/TASK_model.md" "$(agent_argv)"
+    assert_eq 'generated model without variant on resume' 'dispatch-local.v1/wanted' "$(opencode_worker_model)"
     echo '## Report' >> "$T"
     run_dispatch --effort xhigh "$T"
-    assert_eq 'reported task continues with requested variant' "opencode|$wt|-s|$sid|--standalone|-m|dispatch-local.v1/wanted#xhigh|--prompt|Continue task: $wt/context/TASK_model.md - read it from the end." "$(agent_argv)"
+    assert_eq 'reported task continues with requested variant' "opencode|$wt|-s|$sid|--standalone|--prompt|Continue task: $wt/context/TASK_model.md - read it from the end." "$(agent_argv)"
+    assert_eq 'resumed effort reaches config' 'dispatch-local.v1/wanted#xhigh' "$(opencode_worker_model)"
 
     write_task "$T" 'In Progress' 'Local Model' "$sid" terea@model opencode
     run_dispatch --interrupted "$T"
     assert_contains 'interrupted turn addresses the same session and task' \
-        "|-s|$sid|--standalone|-m|dispatch-local.v1/wanted|--prompt|Continue task: $wt/context/TASK_model.md - your session was interrupted" "$(agent_argv)"
+        "|-s|$sid|--standalone|--prompt|Continue task: $wt/context/TASK_model.md - your session was interrupted" "$(agent_argv)"
 
     # RD: A provider with a wrong endpoint, context, SDK or reasoning list can be accepted yet misroute every turn.
     begin test_opencode_provider "the standalone worker gets the native OpenCode provider and explicit pins win"
@@ -383,7 +411,12 @@ PYPROVIDER
     assert_contains 'explicit config masked' 'OPENCODE_CONFIG_CONTENT=<masked>' "$OUT"
     assert_eq 'preview contains no nested secret' '' "$(grep -F private-pin <<< "$OUT$ERR")"
     run_dispatch "$T"
-    assert_eq 'explicit provider config wins' "$pin" "$(cat "$LOG.config")"
+    python3 - "$LOG.config" "$pin" <<'PYPIN' && ok 'provider pin preserved with selection' || fail 'provider pin or model lost'
+import json, sys
+expected = json.loads(sys.argv[2])
+expected["model"] = "dispatch-local.v1/wanted"
+assert json.load(open(sys.argv[1])) == expected
+PYPIN
 
     # RD: Printing an unrelated ID or writing the dry-run ID makes the setup preview unreliable for handoff.
     begin test_opencode_preview "preview and setup show the exact planned command and provider"
@@ -396,7 +429,7 @@ PYPROVIDER
         [[ "$sid" =~ ^ses_[0-9a-f]{12}[[:alnum:]]{14}$ ]] && ok 'preview ID' || fail 'missing preview ID'
         assert_contains 'preview shows provider env' 'OPENCODE_CONFIG_CONTENT=' "$OUT"
         assert_contains 'preview includes derived context' '131072' "$OUT"
-        assert_contains 'preview includes model argv' '-m dispatch-local.v1/wanted' "$OUT"
+        assert_contains 'preview includes model default' 'OpenCode config model: dispatch-local.v1/wanted' "$OUT"
         if [ "$option" = --dry-run ]; then
             assert_eq 'dry-run leaves task and checkout intact' "$before" "$(snapshot)"
         else
@@ -434,7 +467,47 @@ PYPROVIDER
     git -C "$MAIN" config dispatch.model.local.v1.efforts medium
     run_dispatch --agent local.v1 --effort medium "$T"
     assert_eq 'named model starts' 0 "$STATUS"
-    assert_contains 'operator provider selected' '|-m|fixture/unit#medium|--prompt|' "$(agent_argv)"
+    sid=$(opencode_sid "$T")
+    wt="$ROOT/terea@model"
+    assert_eq 'interactive start argv' "opencode|$wt|-s|$sid|--standalone|--prompt|Task: context/TASK_model.md" "$(agent_argv)"
+    assert_eq 'start uses requested variant' 'fixture/unit#medium' "$(opencode_worker_model)"
+    run_dispatch "$T"
+    assert_eq 'named model resumes' 0 "$STATUS"
+    assert_eq 'interactive resume argv' "opencode|$wt|-s|$sid|--standalone|--prompt|Follow-up task: $wt/context/TASK_model.md" "$(agent_argv)"
+    assert_eq 'resume uses model default' 'fixture/unit' "$(opencode_worker_model)"
+
+    # RD: Replacing inherited inline config can drop a named provider or expose its credentials in previews.
+    begin test_opencode_inherited "the selected model overrides only the model in an inherited inline config"
+    model_project
+    git -C "$MAIN" config dispatch.model.local.v1.harness opencode
+    git -C "$MAIN" config dispatch.model.local.v1.opencode-model fixture/unit
+    pin='{"model":"old/default", /* provider */ "providers":{"fixture":{"settings":{"apiKey":"private-pin","baseURL":"https://fixture.invalid/v1"},},},}'
+    OPENCODE_CONFIG_CONTENT=$pin run_dispatch --dry-run --agent local.v1 "$T"
+    assert_eq 'preview with inherited config succeeds' 0 "$STATUS"
+    assert_eq 'preview masks inherited config' '' "$(grep -F private-pin <<< "$OUT$ERR")"
+    OPENCODE_CONFIG_CONTENT=$pin run_dispatch --agent local.v1 "$T"
+    assert_eq 'inherited config launch succeeds' 0 "$STATUS"
+    assert_eq 'model overrides old selection' 'fixture/unit' "$(opencode_worker_model)"
+    python3 - "$LOG.config" <<'PYINHERITED' && ok 'inherited provider retained' || fail 'lost inherited provider settings'
+import json, sys
+settings = json.load(open(sys.argv[1]))["providers"]["fixture"]["settings"]
+assert settings == {"apiKey": "private-pin", "baseURL": "https://fixture.invalid/v1"}
+PYINHERITED
+    OPENCODE_CONFIG_CONTENT='[]' refused 'invalid inline config' 'expected a JSON object' "$T"
+
+    # RD: A fake that accepts run-only flags in the TUI hides a launch failure on every interactive dispatch.
+    begin test_opencode_flags "the 2.4.3 fake checks flags by subcommand"
+    local flag_err
+    for flag in -m --model --format; do
+        flag_err=$(AGENT_LOG="$LOG" "$FAKEBIN/opencode" "$wt" "$flag" fixture/unit 2>&1)
+        assert_eq "TUI rejects $flag" 2 "$?"
+        assert_contains 'fake names invalid flag' "Unrecognized flag: $flag" "$flag_err"
+    done
+    AGENT_LOG="$LOG" "$FAKEBIN/opencode" run -m fixture/unit --format json 'Task'
+    assert_eq 'run accepts model and format' 0 "$?"
+    flag_err=$(AGENT_LOG="$LOG" "$FAKEBIN/opencode" run --prompt task 2>&1)
+    assert_eq 'run rejects TUI-only prompt' 2 "$?"
+    assert_contains 'run names invalid flag' 'Unrecognized flag: --prompt' "$flag_err"
 
     # RD: Treating the last event as the answer loses text deltas; approving ask requests changes unattended permissions.
     begin test_opencode_headless "JSONL preserves rejected tools and saves only the last assistant message"

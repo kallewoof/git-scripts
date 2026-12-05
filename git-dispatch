@@ -773,6 +773,33 @@ print(json.dumps({"providers": {provider: {
 PYCONFIG
 }
 
+opencode_select_model() {
+    OPENCODE_CONFIG_CONTENT=$2 python3 - "$1" <<'PYMODEL'
+import json
+import os
+import re
+import sys
+
+# OpenCode accepts JSONC. Preserve quoted strings while removing comments and trailing commas.
+quoted = r'"(?:[^"\\]|\\.)*"'
+
+def strip_syntax(match):
+    return match[0] if match[0].startswith('"') else " "
+
+source = os.environ["OPENCODE_CONFIG_CONTENT"] or "{}"
+source = re.sub(quoted + r"|//[^\r\n]*|/\*[\s\S]*?\*/", strip_syntax, source)
+source = re.sub(quoted + r"|,(?=\s*[}\]])", strip_syntax, source)
+try:
+    config = json.loads(source)
+except ValueError:
+    sys.exit("git-dispatch: expected a JSON object in OPENCODE_CONFIG_CONTENT")
+if not isinstance(config, dict):
+    sys.exit("git-dispatch: expected a JSON object in OPENCODE_CONFIG_CONTENT")
+config["model"] = sys.argv[1]
+print(json.dumps(config, separators=(",", ":")))
+PYMODEL
+}
+
 declare -A derived_env
 worker_env=()
 selected_agent=$agent_opt
@@ -803,10 +830,6 @@ if [ -n "$model" ]; then
         done
     fi
     model_env[$model.GIT_DISPATCH_IMPLEMENTER]=${model_impl[$model]}
-    for key in "${!model_env[@]}"; do
-        [ "${key%.*}" = "$model" ] || continue
-        worker_env+=("${key##*.}=${model_env[$key]}")
-    done
     worker_path=${model_env[$model.PATH]-$PATH}
 fi
 
@@ -916,11 +939,18 @@ if [ "$agent" = opencode ]; then
             die "--effort '$effort' is not a level ${model:-opencode} takes (${levels:-none})"
         ref+="#$effort"
     fi
+    if [ -n "$ref" ] && (( ! headless )); then
+        # The full TUI selects its default model from the private server's config.
+        base_config=${model_env[$model.OPENCODE_CONFIG_CONTENT]-${OPENCODE_CONFIG_CONTENT:-}}
+        model_env[$model.OPENCODE_CONFIG_CONTENT]=$(opencode_select_model "$ref" "$base_config") || exit 1
+    fi
     # The shared server can already be running with another dispatch's environment.
     if [[ -n "$model" && -v 'model_env[$model.OPENCODE_CONFIG_CONTENT]' ]]; then
         opencode_flags+=(--standalone)
     fi
-    [ -z "$ref" ] || opencode_flags+=(-m "$ref")
+    if [ -n "$ref" ] && (( headless )); then
+        opencode_flags+=(-m "$ref")
+    fi
     for arg in "${agent_args[@]}"; do
         case "$arg" in
             --auto|--auto=*|--yolo|--yolo=*|--dangerously-skip-permissions*|--session*|-s*|--fork*|--continue*|-c|\
@@ -937,6 +967,13 @@ else
     for e in "${efforts[@]}"; do [ "$e" = "$effort" ] && known=1; done
     [ "$known" -eq 1 ] ||
         die "--effort '$effort' is not a level $agent takes (${efforts[*]})"
+fi
+
+if [ -n "$model" ]; then
+    for key in "${!model_env[@]}"; do
+        [ "${key%.*}" = "$model" ] || continue
+        worker_env+=("${key##*.}=${model_env[$key]}")
+    done
 fi
 
 if [ -n "$cwd_opt" ]; then
@@ -1284,6 +1321,9 @@ fi
 echo "$SELF: task $task_abs ($status, $how)"
 if [ -n "$model" ] && (( dry_run || setup_only )); then
     echo "$SELF: model: $model"
+    if [ "$agent" = opencode ] && [ -n "$ref" ] && (( ! headless )); then
+        printf '%s: OpenCode config model: %q\n' "$SELF" "$ref"
+    fi
     for assignment in "${worker_env[@]}"; do
         key=${assignment%%=*}
         source_note=""

@@ -885,15 +885,18 @@ git dispatch --agent local --effort medium context/TASK_x.md
 Dispatch generates a native OpenCode provider named `dispatch-<name>` in `OPENCODE_CONFIG_CONTENT`,
 with base URL `<url>/v1` and the probed context limit. It passes `--standalone` so the server that
 reads this configuration inherits the worker's environment. An explicit `OPENCODE_CONFIG_CONTENT`
-in the model's `env` takes precedence as a whole. Supply the same provider and model IDs in that
-configuration. Dispatch still checks the server's model list and masks the explicit JSON in previews.
+in the model's `env` supplies the provider configuration and must define the same provider and model
+IDs. Dispatch still checks the server's model list and masks the explicit JSON in previews.
 
 The optional comma-separated `efforts` lists the levels the model accepts. The same list populates
-`capabilities.reasoning.effort` in the generated model. The example passes
-`-m dispatch-local/<model>#medium`. Omitting `--effort` passes `-m dispatch-local/<model>` so the
-model's own default applies. Bare `--agent opencode` and models with no listed levels refuse explicit
-effort. To use an existing provider, set `dispatch.model.<name>.opencode-model` to `<provider>/<model>`
-and omit both server keys.
+`capabilities.reasoning.effort` in the generated model. For interactive starts and resumes, dispatch sets
+the top-level `model` in `OPENCODE_CONFIG_CONTENT` and passes `--standalone`. The example sets
+`"model":"dispatch-local/<model>#medium"`. Omitting `--effort` leaves off the variant suffix.
+This sets the TUI default. OpenCode 2.4.3 can fall back to another model on startup and gives a
+saved session's model and variant priority on resume.
+Headless `opencode run` receives the selection through its `-m` flag, including on resume.
+Bare `--agent opencode` and models with no listed levels refuse explicit effort. To use an existing
+provider, set `dispatch.model.<name>.opencode-model` to `<provider>/<model>` and omit both server keys.
 
 Add this instruction to the repository's worker rules: **If `GIT_DISPATCH_IMPLEMENTER` is set,
 write its value verbatim as `Implementer` in the task header.** Dispatch supplies this variable
