@@ -11,10 +11,17 @@
 # merged locally but have not pushed is left alone, since nothing outside this repo has it
 # yet. To count local merges instead, point $base at "refs/heads/$default_branch".
 #
-# Deletion is by -D after an explicit ancestry check, not by -d. `git branch -d` measures
-# against HEAD (or the branch's own upstream), so run from a feature branch it refuses to
-# delete branches that really are upstream; the check below is the stronger one -- every
-# commit on the branch is already contained in $base, so only the label goes away.
+# Deletion is by -D after an explicit check, not by -d. `git branch -d` measures against
+# HEAD (or the branch's own upstream), so run from a feature branch it refuses to delete
+# branches that really are upstream. A branch goes when either holds:
+#
+#   1. Every commit on it is contained in $base (a merge commit or fast-forward). Only the
+#      label goes away.
+#   2. Its changes are in $base under other commits: "squash and merge", "rebase and
+#      merge", or a cherry-pick. The branch's own commits are not ancestors of anything
+#      upstream, so check 1 cannot see them; see squash_merged below. Here the commits
+#      themselves do go (git prints each tip, and the reflog keeps it), but no content
+#      does: it is all in $base already.
 
 # An exact check. `git branch | grep detached` reads git's English output and would also
 # fire on a branch merely named something like "detached-experiment".
@@ -36,6 +43,41 @@ if ! git show-ref --verify --quiet "$base"; then
     exit 1
 fi
 
+# True when $1's changes are already in $base, though its commits are not. Two tests,
+# because each misses a case the other catches:
+#
+#   a. Merging the branch into $base would change nothing: the 3-way merge (from their
+#      merge base) comes out as exactly $base's tree. This survives upstream having moved
+#      on around the squash commit, but conflicts -- and so says no -- once upstream has
+#      since rewritten the same lines. Needs git 2.38+ for --write-tree; an older git
+#      fails the test and falls through to b.
+#   b. One upstream commit has the same patch as the whole branch. The branch is folded
+#      into a throwaway commit (its tip's tree on top of the merge base: exactly what a
+#      squash produces) and `git cherry` compares patch IDs against upstream's commits
+#      since the fork. This survives later edits to the same lines, but misses a squash
+#      whose diff differs, e.g. by context lines that changed upstream before the merge.
+#
+# A squash that upstream later reverted still matches b; the work stays reachable through
+# the squash commit in $base.
+squash_merged() {
+    local branch="$1" mb tree squashed
+    mb=$(git merge-base "$base" "$branch") || return 1
+
+    tree=$(git merge-tree --write-tree "$base" "$branch" 2>/dev/null) &&
+        [ "$tree" = "$(git rev-parse "$base^{tree}")" ] && return 0
+
+    # A fixed identity, so this works in a repo with no user.name configured, and unsigned,
+    # since commit-tree honours commit.gpgSign. The commit is never referenced and is
+    # pruned by gc.
+    squashed=$(GIT_AUTHOR_NAME=git-cleanup GIT_AUTHOR_EMAIL=git-cleanup@localhost \
+               GIT_COMMITTER_NAME=git-cleanup GIT_COMMITTER_EMAIL=git-cleanup@localhost \
+               git commit-tree --no-gpg-sign "$branch^{tree}" -p "$mb" -m squash) || return 1
+    case $(git cherry "$base" "$squashed") in
+        -*) return 0 ;;
+    esac
+    return 1
+}
+
 # Branch names only, one per line. `git branch` marks the current branch with "*", which
 # word-splits into an argument of its own and reaches `git branch -d` as a literal "*".
 # The two exclusions are exact, whole-line matches: `grep -v "$default_branch"` is a
@@ -44,6 +86,9 @@ git for-each-ref --format='%(refname:short)' refs/heads |
     grep -vxF -e "$default_branch" -e "$current" |
     while IFS= read -r branch; do
         if git merge-base --is-ancestor "$branch" "$base"; then
+            git branch -D "$branch"
+        elif squash_merged "$branch"; then
+            echo "git-cleanup: $branch: changes are in $base under other commits (squash/rebase merge)"
             git branch -D "$branch"
         fi
     done

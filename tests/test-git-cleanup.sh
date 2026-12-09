@@ -8,9 +8,10 @@
 # standing in for the remote -- and touches nothing outside it; no network needed. Each
 # test names the behaviour it pins; see the final summary for the full mapping.
 #
-# The contract under test is one sentence: a branch is removed only if every commit on it
-# is already contained in origin's default branch. Every test below is either an instance
-# of that, or a branch that must therefore survive.
+# The contract under test: a branch is removed only if everything on it is already in
+# origin's default branch -- either its commits themselves (tests 1-8), or its changes
+# under other commits, as "squash and merge" and "rebase and merge" leave them (tests
+# 9-11). Every test below is either an instance of that, or a branch that must survive.
 
 set -u
 
@@ -257,6 +258,109 @@ test8() {
     assert_has_branch "$repo" unmerged "nothing at all is deleted"
 }
 
+# A two-commit topic branch in $repo, forked from origin/main, and a squash of it pushed
+# to the remote's main. Leaves the clone fetched and on main. The remote gets an
+# unrelated commit first, so the squash does not sit directly on the fork point.
+squash_merge_topic() {
+    local remote="$1" repo="$2" branch="$3"
+    git -C "$repo" checkout -q -b "$branch" origin/main
+    printf 'one\ntwo\n' > "$repo/$branch.txt"
+    git -C "$repo" add -A && git -C "$repo" commit -qm "$branch: first"
+    printf 'one\ntwo\nthree\n' > "$repo/$branch.txt"
+    git -C "$repo" add -A && git -C "$repo" commit -qm "$branch: second"
+    git -C "$repo" checkout -q main
+
+    commit_in "$remote" "other-$branch.txt" "unrelated upstream work before squashing $branch"
+    git -C "$remote" fetch -q "$repo" "$branch"
+    git -C "$remote" merge -q --squash FETCH_HEAD >/dev/null 2>&1
+    git -C "$remote" commit -qm "$branch (squashed)"
+    git -C "$repo" fetch -q origin
+}
+
+# --- test 9: squash-merged branches ----------------------------------------------
+
+test9() {
+    echo "test 9: a squash-merged branch goes, also after upstream has moved on"
+    local d="$WORK/t9" remote="$WORK/t9/remote" repo="$WORK/t9/local"
+    fresh "$d"
+    setup_branches "$repo"
+
+    squash_merge_topic "$remote" "$repo" squashed
+    squash_merge_topic "$remote" "$repo" squashed-then-edited
+    squash_merge_topic "$remote" "$repo" squashed-then-moved
+    # Upstream rewrites the very lines the branch added: the merge test now conflicts, so
+    # only the patch-ID test can find it.
+    printf 'ONE\ntwo\nthree\n' > "$remote/squashed-then-edited.txt"
+    git -C "$remote" add -A && git -C "$remote" commit -qm "edit squashed lines"
+    # Upstream changes context next to the branch before it is squashed: the patch differs,
+    # so only the merge test can find it.
+    git -C "$repo" checkout -q -b context-moved origin/main
+    printf 'a\nb\nc\nd\ne\nf\n' > "$repo/ctx.txt"
+    git -C "$repo" add -A && git -C "$repo" commit -qm "context-moved"
+    git -C "$repo" checkout -q main
+    printf 'a\nb\nc\n' > "$remote/ctx.txt"
+    git -C "$remote" add -A && git -C "$remote" commit -qm "ctx starts upstream"
+    git -C "$remote" fetch -q "$repo" context-moved
+    git -C "$remote" merge -q --squash -X theirs FETCH_HEAD >/dev/null 2>&1
+    git -C "$remote" commit -qm "context-moved (squashed)"
+    git -C "$repo" fetch -q origin
+
+    run_cleanup "$repo"
+    assert_eq "exits 0" "0" "$ST"
+    assert_no_branch "$repo" squashed "a squash-merged branch is removed"
+    assert_no_branch "$repo" squashed-then-edited "and one whose lines upstream has since edited"
+    assert_no_branch "$repo" squashed-then-moved "and one squashed before later upstream work"
+    assert_no_branch "$repo" context-moved "and one whose squash diff differs from the branch's"
+    assert_has_branch "$repo" unpushed "the unpushed branch still survives"
+    assert_has_branch "$repo" unmerged "the unmerged branch still survives"
+}
+
+# --- test 10: rebase-merged branches ---------------------------------------------
+
+test10() {
+    echo "test 10: a rebase-merged branch (same changes, new commits) goes"
+    local d="$WORK/t10" remote="$WORK/t10/remote" repo="$WORK/t10/local"
+    fresh "$d"
+
+    git -C "$repo" checkout -q -b rebased
+    commit_in "$repo" r1.txt "rebased: first"
+    commit_in "$repo" r2.txt "rebased: second"
+    git -C "$repo" checkout -q main
+    commit_in "$remote" other.txt "upstream moved on"
+    git -C "$remote" fetch -q "$repo" rebased
+    git -C "$remote" cherry-pick "$(git -C "$repo" rev-parse origin/main)..FETCH_HEAD" >/dev/null
+    git -C "$repo" fetch -q origin
+
+    run_cleanup "$repo"
+    assert_no_branch "$repo" rebased "a branch whose commits were replayed upstream is removed"
+}
+
+# --- test 11: partly-merged branches stay ----------------------------------------
+
+test11() {
+    echo "test 11: a branch with anything not yet upstream stays"
+    local d="$WORK/t11" remote="$WORK/t11/remote" repo="$WORK/t11/local"
+    fresh "$d"
+
+    squash_merge_topic "$remote" "$repo" more-after-squash
+    git -C "$repo" checkout -q more-after-squash
+    commit_in "$repo" later.txt "work after the squash merge"
+    git -C "$repo" checkout -q main
+
+    git -C "$repo" checkout -q -b half-picked
+    commit_in "$repo" h1.txt "half: picked"
+    commit_in "$repo" h2.txt "half: not picked"
+    git -C "$repo" checkout -q main
+    git -C "$remote" fetch -q "$repo" half-picked
+    git -C "$remote" cherry-pick FETCH_HEAD~1 >/dev/null
+    git -C "$repo" fetch -q origin
+
+    run_cleanup "$repo"
+    assert_has_branch "$repo" more-after-squash "a squash-merged branch with later commits survives"
+    assert_has_branch "$repo" half-picked "a branch only partly picked upstream survives"
+    assert_missing "neither is reported as squash-merged" "under other commits"
+}
+
 test1
 test2
 test3
@@ -265,6 +369,9 @@ test5
 test6
 test7
 test8
+test9
+test10
+test11
 
 echo
 echo "== behaviour -> test mapping =="
@@ -276,6 +383,9 @@ echo "5. the '*' marker never becomes an argument ................ test5"
 echo "6. the checked-out branch is never deleted ................. test6"
 echo "7. detached HEAD refuses; 'detached-*' names do not ........ test7"
 echo "8. no upstream ref -> refuse, delete nothing ............... test8"
+echo "9. squash-merged goes, even after upstream edits ............ test9"
+echo "10. rebase-merged (replayed commits) goes .................. test10"
+echo "11. anything not yet upstream keeps the branch ............. test11"
 echo
 echo "$TESTS_RUN assertions, $TESTS_FAILED failed"
 [ "$TESTS_FAILED" -eq 0 ]
